@@ -1,4 +1,5 @@
 import os
+import secrets
 
 from fastapi import Header, HTTPException
 
@@ -29,6 +30,16 @@ def edit_pin() -> str:
 
 def master_admin_pin() -> str:
     return _regional_setting_value("master_admin_pin") or os.getenv("MASTER_ADMIN_PIN", "54321")
+
+
+def director_control_pin(region: str | None = None) -> str:
+    """Low-privilege race-day control PIN; never include this in API payloads."""
+    key = regional_pin_key("director_control_pin", region)
+    return get_setting_value_safe(key) or os.getenv("DIRECTOR_CONTROL_PIN", "1234")
+
+
+def director_pin_matches(value: str | None, region: str | None = None) -> bool:
+    return bool(value) and secrets.compare_digest(str(value), director_control_pin(region))
 
 
 def require_edit_pin(x_admin_pin: str | None = Header(default=None)) -> None:

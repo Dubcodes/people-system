@@ -247,14 +247,19 @@
           <span>New Master PIN For This Region</span>
           <input id="master-pin-input" type="password" inputmode="numeric" placeholder="Leave blank to keep current">
         </label>
+        <label class="field">
+          <span>New Director Control PIN For This Region</span>
+          <input id="director-pin-input" type="password" inputmode="numeric" maxlength="4" placeholder="4 digits; leave blank to keep current">
+        </label>
       </div>
       <div class="button-row">
         <button id="save-pins" class="primary" type="button">Save Regional PINs</button>
         <button id="clear-admin-pin" type="button">Reset Regional Edit / Editor PIN</button>
         <button id="clear-master-pin" class="danger" type="button">Reset Regional Master PIN</button>
+        <button id="clear-director-pin" type="button">Reset Director Control PIN</button>
         <button id="clear-legacy-pins" type="button">Clear Legacy Global PIN Overrides</button>
       </div>
-      <p class="subtle">If both regional PINs are forgotten, use the environment/default Master PIN to open this page, then reset the regional values. Current default fallbacks are controlled by <code>EDIT_PIN</code>, <code>ADMIN_PIN</code>, and <code>MASTER_ADMIN_PIN</code> in the app environment.</p>
+      <p class="subtle">Director Control is a separate 4-digit race-day selection PIN. Its default fallback is <code>1234</code>; it is never shown after saving. Edit and Master recovery remain controlled by their environment fallbacks.</p>
       <div class="status subtle" id="pin-status"></div>
     </section>
 
@@ -280,6 +285,7 @@
     const auditList = document.getElementById('audit-list');
     const adminPinInput = document.getElementById('admin-pin-input');
     const masterPinInput = document.getElementById('master-pin-input');
+    const directorPinInput = document.getElementById('director-pin-input');
     const maintenanceStatus = document.getElementById('maintenance-status');
     const trackAliasStatus = document.getElementById('track-alias-status');
     const trackAliasPanel = document.getElementById('track-alias-panel');
@@ -879,6 +885,7 @@
       if (response.ok) {
         adminPinInput.value = '';
         masterPinInput.value = '';
+        directorPinInput.value = '';
         await loadOverview();
         await loadAudit();
       }
@@ -916,12 +923,13 @@
     document.getElementById('save-pins').addEventListener('click', async () => {
       const adminPin = adminPinInput.value.trim();
       const masterPin = masterPinInput.value.trim();
-      if (!adminPin && !masterPin) {
+      const directorPin = directorPinInput.value.trim();
+      if (!adminPin && !masterPin && !directorPin) {
         pinStatus.textContent = 'Enter at least one new regional PIN or use the reset buttons.';
         return;
       }
       if (!window.confirm('Update regional PINs now?')) return;
-      await savePins({ edit_pin: adminPin || null, master_admin_pin: masterPin || null });
+      await savePins({ edit_pin: adminPin || null, master_admin_pin: masterPin || null, director_control_pin: directorPin || null });
     });
     document.getElementById('clear-admin-pin').addEventListener('click', async () => {
       if (!window.confirm('Reset this region Edit PIN and fall back to EDIT_PIN, ADMIN_PIN, or default?')) return;
@@ -930,6 +938,10 @@
     document.getElementById('clear-master-pin').addEventListener('click', async () => {
       if (!window.confirm('Reset this region Master PIN and fall back to MASTER_ADMIN_PIN or default?')) return;
       await savePins({ clear_master_override: true });
+    });
+    document.getElementById('clear-director-pin').addEventListener('click', async () => {
+      if (!window.confirm('Reset this region Director Control PIN to its environment/default fallback?')) return;
+      await savePins({ clear_director_control_override: true });
     });
     document.getElementById('clear-legacy-pins').addEventListener('click', async () => {
       if (!window.confirm('Clear old global PIN overrides from the database? Regional PINs and environment/default fallbacks will remain.')) return;

@@ -583,35 +583,44 @@ def master_password_status(db: Session = Depends(get_db), _: None = Depends(requ
     edit_key = regional_pin_key("edit_pin", region)
     admin_key = regional_pin_key("admin_pin", region)
     master_key = regional_pin_key("master_admin_pin", region)
+    director_key = regional_pin_key("director_control_pin", region)
     return {
         "current_region": region,
         "edit_pin_overridden": bool(get_setting_value(db, edit_key) or get_setting_value(db, admin_key)),
         "master_admin_pin_overridden": bool(get_setting_value(db, master_key)),
+        "director_control_pin_overridden": bool(get_setting_value(db, director_key)),
         "legacy_global_edit_pin_overridden": bool(get_setting_value(db, "edit_pin") or get_setting_value(db, "admin_pin")),
         "legacy_admin_pin_overridden": bool(get_setting_value(db, "admin_pin")),
         "legacy_global_master_admin_pin_overridden": bool(get_setting_value(db, "master_admin_pin")),
         "edit_pin_key": edit_key,
         "master_admin_pin_key": master_key,
+        "director_control_pin_key": director_key,
         "fallback_note": "Environment EDIT_PIN/ADMIN_PIN and MASTER_ADMIN_PIN remain fallbacks for recovery. Defaults are also accepted unless changed in the app environment.",
     }
 
 
 @router.put("/master/passwords")
 def master_update_passwords(payload: dict, db: Session = Depends(get_db), _: None = Depends(require_master_admin_pin)):
-    region = normalize_region(payload.get("region")) or default_region()
+    # Each deployed Master Admin page manages only its own regional instance.
+    # Cross-region mutation is deliberately not exposed through this endpoint.
+    region = default_region()
     edit_key = regional_pin_key("edit_pin", region)
     admin_key = regional_pin_key("admin_pin", region)
     master_key = regional_pin_key("master_admin_pin", region)
+    director_key = regional_pin_key("director_control_pin", region)
     edit_value = (payload.get("edit_pin") or payload.get("admin_pin") or "").strip() or None
     master_value = (payload.get("master_admin_pin") or "").strip() or None
+    director_value = (payload.get("director_control_pin") or "").strip() or None
     clear_edit = bool(payload.get("clear_edit_override") or payload.get("clear_admin_override"))
     clear_master = bool(payload.get("clear_master_override"))
+    clear_director = bool(payload.get("clear_director_control_override"))
     clear_legacy_global = bool(payload.get("clear_legacy_global_overrides"))
 
     before = {
         "region": region,
         "edit_pin_overridden": bool(get_setting_value(db, edit_key) or get_setting_value(db, admin_key)),
         "master_admin_pin_overridden": bool(get_setting_value(db, master_key)),
+        "director_control_pin_overridden": bool(get_setting_value(db, director_key)),
         "legacy_global_edit_pin_overridden": bool(get_setting_value(db, "edit_pin") or get_setting_value(db, "admin_pin")),
         "legacy_global_master_admin_pin_overridden": bool(get_setting_value(db, "master_admin_pin")),
     }
@@ -620,6 +629,8 @@ def master_update_passwords(payload: dict, db: Session = Depends(get_db), _: Non
         raise HTTPException(status_code=422, detail="Edit PIN must be at least 4 digits.")
     if master_value is not None and (not master_value.isdigit() or len(master_value) < 4):
         raise HTTPException(status_code=422, detail="Master PIN must be at least 4 digits.")
+    if director_value is not None and (not director_value.isdigit() or len(director_value) != 4):
+        raise HTTPException(status_code=422, detail="Director Control PIN must be exactly 4 digits.")
 
     if clear_edit:
         set_setting_value(db, edit_key, None)
@@ -631,6 +642,11 @@ def master_update_passwords(payload: dict, db: Session = Depends(get_db), _: Non
         set_setting_value(db, master_key, None)
     elif master_value is not None:
         set_setting_value(db, master_key, master_value)
+
+    if clear_director:
+        set_setting_value(db, director_key, None)
+    elif director_value is not None:
+        set_setting_value(db, director_key, director_value)
 
     if clear_legacy_global:
         set_setting_value(db, "edit_pin", None)
@@ -646,10 +662,11 @@ def master_update_passwords(payload: dict, db: Session = Depends(get_db), _: Non
             "region": region,
             "edit_pin_overridden": bool(get_setting_value(db, edit_key) or get_setting_value(db, admin_key)),
             "master_admin_pin_overridden": bool(get_setting_value(db, master_key)),
+            "director_control_pin_overridden": bool(get_setting_value(db, director_key)),
             "legacy_global_edit_pin_overridden": bool(get_setting_value(db, "edit_pin") or get_setting_value(db, "admin_pin")),
             "legacy_global_master_admin_pin_overridden": bool(get_setting_value(db, "master_admin_pin")),
         },
-        notes=f"Master admin updated {region} Edit/Master PIN overrides. Raw PIN values were not stored in the audit log.",
+        notes=f"Master admin updated {region} Edit/Master/Director PIN overrides. Raw PIN values were not stored in the audit log.",
         actor="master_admin",
     )
     db.commit()

@@ -187,6 +187,9 @@
     .card::after { content: ""; position: absolute; inset: 0; background: linear-gradient(180deg, rgba(20,18,16,0) 28%, rgba(20, 18, 16, 0.9)); pointer-events: none; }
     .card.selected-person { outline: 4px solid #2f9e44; outline-offset: 2px; }
     .card.operator-highlight { outline: 4px solid #f08c00; outline-offset: 2px; }
+    .card.follower-selected { outline: 4px solid #228be6; outline-offset: 2px; }
+    .card.operator-highlight.follower-selected { outline-color: #f08c00; }
+    .card.selected-person.operator-highlight, .card.selected-person.follower-selected { outline-color: #2f9e44; }
     .quick-title-row { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
     .quick-title-row button { width: auto; min-width: 40px; padding: 8px 10px; }
     .card-content { position: relative; z-index: 1; color: white; display: grid; gap: 6px; width: 100%; }
@@ -263,6 +266,9 @@
     .horse-number-control.scratched { color:#8f2f1d; border-color:rgba(143,47,29,.38); text-decoration:line-through; opacity:.75; }
     .horse-number-choice { position:relative; }
     .horse-number-choice summary { list-style:none; cursor:pointer; }
+    .race-toolbar { position:relative; }
+    .race-time-tooltip { position:absolute; z-index:8; display:none; transform:translate(-50%, -100%); margin-top:-6px; padding:5px 7px; border-radius:7px; background:#243746; color:white; font-size:11px; white-space:nowrap; pointer-events:none; }
+    .race-time-tooltip.visible { display:block; }
     .horse-number-choice summary::-webkit-details-marker { display:none; }
     .horse-number-choices { position:absolute; z-index:25; top:calc(100% + 4px); left:0; min-width:170px; display:grid; gap:4px; padding:6px; border:1px solid var(--line); border-radius:10px; background:var(--panel); box-shadow:var(--shadow); }
     .horse-number-choices button { justify-content:flex-start; min-height:30px; padding:5px 7px; font-size:12px; white-space:normal; text-align:left; }
@@ -279,6 +285,12 @@
     @media (max-width: 1050px) {
       .layout { grid-template-columns: 1fr; }
       .side-panel { position: static; max-height: none; }
+    }
+    /* Touch tablets retain the proven desktop relationship between Viewer and Quick Look. */
+    @media (min-width: 700px) and (max-width: 1050px) and (hover: none) and (pointer: coarse) {
+      .layout { grid-template-columns: minmax(0, 1fr) minmax(220px, 240px); }
+      .layout.large-side { grid-template-columns: minmax(0, 1fr) minmax(230px, 280px); }
+      .side-panel { position: sticky; top: 14px; max-height: calc(100vh - 28px); }
     }
     @media (max-width: 600px) {
       .layout { padding: 10px; }
@@ -299,6 +311,7 @@
             <div class="eyebrow" id="brand-title">Race Day People Intelligence</div>
           </div>
           <div class="race-meta-group">
+            <button id="director-control" class="sync-status" type="button" title="Take Director Control" aria-label="Take Director Control">FOLLOWING</button>
             <button class="sync-status" id="sync-reconnect" type="button" title="Refresh shared state" aria-label="Refresh shared state"><span class="sync-dot"></span><span class="sync-label">Sync lost</span></button>
             <div class="pill" id="race-meta">No meeting loaded yet</div>
           </div>
@@ -383,6 +396,7 @@
     const layout = document.getElementById("layout");
     const syncReconnectButton = document.getElementById("sync-reconnect");
     const fullscreenToggle = document.getElementById("fullscreen-toggle");
+    const directorControlButton = document.getElementById("director-control");
 
     const settings = JSON.parse(localStorage.getItem("peopleSystemSettings") || "{}");
     const theme = settings.theme || {};
@@ -410,6 +424,7 @@
     clearStaleRaceDateOverride();
 
     let selectedPersonId = null;
+    let followerSelectedPersonId = null;
     let selectedRaceId = null;
     let selectedTrack = null;
     let selectedRaceDate = null;
@@ -445,6 +460,47 @@
     let syncLost = false;
     let lastStateRuntimeId = null;
     let needsAuthoritativeReconcile = false;
+    let directorState = { active: false, is_director: false };
+    let directorControlToken = sessionStorage.getItem("peopleSystemDirectorControlToken") || "";
+    let directorMutationId = 0;
+    let autoMutationId = Date.now();
+    let directorClientId = sessionStorage.getItem("peopleSystemDirectorClientId") || window.crypto?.randomUUID?.() || `viewer-${Date.now()}-${Math.random()}`;
+    let followerSelectedTimer = null;
+    sessionStorage.setItem("peopleSystemDirectorClientId", directorClientId);
+
+    function directorHeaders(extra = {}) {
+      return directorControlToken ? { ...extra, "X-Director-Control": directorControlToken } : extra;
+    }
+
+    function updateDirectorPresentation(state = directorState) {
+      directorState = state || { active: false, is_director: false };
+      const director = Boolean(directorState.is_director);
+      if (director && Number.isInteger(Number(directorState.mutation_id))) {
+        directorMutationId = Math.max(directorMutationId, Number(directorState.mutation_id));
+      }
+      directorControlButton.textContent = director ? "DIRECTOR" : "FOLLOWING";
+      directorControlButton.classList.toggle("active", director);
+      directorControlButton.title = director ? "Director Control active for this region" : "Following the regional Director. Select to take control.";
+      directorControlButton.setAttribute("aria-label", directorControlButton.title);
+    }
+
+    async function takeDirectorControl() {
+      const pin = window.prompt("Enter the 4-digit Director Control PIN");
+      if (!pin) return;
+      const response = await fetch("/api/viewer-state/director/take-control", {
+        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin, client_id: directorClientId }),
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok || !result.director_control_token) {
+        alert(result.detail || "Director Control was not granted.");
+        return;
+      }
+      directorControlToken = result.director_control_token;
+      directorMutationId = 0;
+      sessionStorage.setItem("peopleSystemDirectorControlToken", directorControlToken);
+      updateDirectorPresentation(result.state?.director);
+      await reconnectNow();
+    }
 
     async function loadInstanceBranding() {
       try {
@@ -527,6 +583,43 @@
       wireQuickLookSizeButton();
     }
 
+    function selectedPersonName(personId) {
+      const people = [...(lastOverview?.all_people || []), ...(lastOverview?.priority_people || []), ...(lastOverview?.active_race || [])];
+      return people.find(person => Number(person.id) === Number(personId))?.name || "selected person";
+    }
+
+    function renderQuickLookLoading(personId) {
+      detailShell.classList.remove("empty-state");
+      detailShell.innerHTML = `<section class="meta-card"><div class="quick-title-row"><div><div class="eyebrow">Selected Person</div><h3>${escapeHtml(selectedPersonName(personId))}</h3></div>${quickLookSizeButtonMarkup()}</div><div class="subtle">Loading Quick Look…</div></section>`;
+      wireQuickLookSizeButton();
+    }
+
+    function renderQuickLookFailure(personId) {
+      detailShell.classList.remove("empty-state");
+      detailShell.innerHTML = `<section class="meta-card"><div class="quick-title-row"><div><div class="eyebrow">Selected Person</div><h3>${escapeHtml(selectedPersonName(personId))}</h3></div>${quickLookSizeButtonMarkup()}</div><div class="subtle">Quick Look could not be loaded. Select another person or refresh shared state.</div></section>`;
+      wireQuickLookSizeButton();
+    }
+
+    function clearFollowerSelection({ restoreDirector = false } = {}) {
+      if (followerSelectedTimer) window.clearTimeout(followerSelectedTimer);
+      followerSelectedTimer = null;
+      followerSelectedPersonId = null;
+      if (lastOverview) renderOverview(lastOverview);
+      if (restoreDirector && selectedPersonId !== null) {
+        loadPersonDetail(selectedPersonId, { publishState: false, authority: "director" });
+      } else if (restoreDirector) {
+        renderEmptyQuickLook();
+      }
+    }
+
+    function setFollowerSelection(personId) {
+      if (followerSelectedTimer) window.clearTimeout(followerSelectedTimer);
+      followerSelectedPersonId = Number(personId);
+      followerSelectedTimer = window.setTimeout(() => {
+        if (followerSelectedPersonId === Number(personId)) clearFollowerSelection({ restoreDirector: true });
+      }, 30000);
+    }
+
     function applyQuickLookSize() {
       const scaledBoost = quickLookBoostPercent * 1.8;
       document.documentElement.style.setProperty("--quick-look-large-width", `${Math.round(250 * (1 + scaledBoost / 100))}px`);
@@ -550,11 +643,12 @@
       return Number.isInteger(personId) && personId > 0 ? personId : null;
     }
 
-    function exactPersonButton(person, className = "person-link") {
+    function exactPersonButton(person, className = "person-link", horseId = null, entityType = "associate") {
       const personId = validPersonId(person?.person_id);
       const name = String(person?.name || "").trim();
       if (!personId || !name) return name ? escapeHtml(name) : "";
-      return `<button type="button" class="${className}" data-select-person-id="${personId}">${escapeHtml(name)}</button>`;
+      const horse = Number.isInteger(Number(horseId)) ? ` data-select-horse-id="${Number(horseId)}"` : "";
+      return `<button type="button" class="${className}" data-select-person-id="${personId}" data-select-entity-type="${escapeHtml(entityType)}"${horse}>${escapeHtml(name)}</button>`;
     }
 
     document.addEventListener("click", event => {
@@ -563,7 +657,7 @@
       const personId = validPersonId(control.dataset.selectPersonId);
       if (!personId) return;
       control.closest(".horse-number-choice")?.removeAttribute("open");
-      loadPersonDetail(personId);
+      loadPersonDetail(personId, { horseId: validPersonId(control.dataset.selectHorseId), entityType: control.dataset.selectEntityType || "person" });
     });
 
     async function requireEditPin(message = "Enter Edit PIN to continue") {
@@ -618,6 +712,10 @@
     function updateAutoControls() {
       autoRaceToggle.classList.toggle("active", autoRaceMode);
       autoRaceToggle.textContent = autoRaceMode ? "AUTO: ON" : "AUTO: OFF";
+    }
+
+    async function invalidateDirectorSelectionContextForRaceChange() {
+      await syncViewerState({ clear_selection_context: true });
     }
 
     function turnAutoOffForManualSelection() {
@@ -693,8 +791,9 @@
       const review = needsNameReview(person) ? `<span class="chip review-chip">Review name</span>` : "";
       const selectedClass = person.id === selectedPersonId ? " selected-person" : "";
       const operatorClass = person.id === operatorHighlightPersonId ? " operator-highlight" : "";
+      const followerClass = person.id === followerSelectedPersonId ? " follower-selected" : "";
       return `
-        <article class="card${selectedClass}${operatorClass}" data-person-id="${person.id}">
+        <article class="card${selectedClass}${operatorClass}${followerClass}" data-person-id="${person.id}">
           ${image}
           <div class="card-content">
             <div>
@@ -714,7 +813,7 @@
       }
       container.innerHTML = people.map(cardMarkup).join("");
       container.querySelectorAll(".card").forEach(card => {
-        card.addEventListener("click", () => loadPersonDetail(card.dataset.personId));
+        card.addEventListener("click", () => loadPersonDetail(card.dataset.personId, { entityType: "person" }));
       });
       applyCardHighlights();
     }
@@ -724,6 +823,7 @@
         const personId = Number(card.dataset.personId);
         card.classList.toggle("selected-person", personId === selectedPersonId);
         card.classList.toggle("operator-highlight", personId === operatorHighlightPersonId);
+        card.classList.toggle("follower-selected", personId === followerSelectedPersonId);
       });
     }
 
@@ -736,24 +836,49 @@
       const preActive = overview.pre_mode ? "active" : "";
       const raceButtons = (overview.races || []).map(race => {
         const active = !overview.pre_mode && overview.selected_race_id === race.id ? "active" : "";
-        return `<button class="${active}" type="button" data-race-id="${race.id}">${escapeHtml(race.label)}</button>`;
+        const scheduled = race.start_time || "";
+        const label = scheduled ? `Race ${race.race_number || race.label}, ${scheduled}` : `Race ${race.race_number || race.label}, time unavailable`;
+        return `<button class="${active}" type="button" data-race-id="${race.id}" data-race-time="${escapeHtml(scheduled)}" aria-label="${escapeHtml(label)}">${escapeHtml(race.label)}</button>`;
       }).join("");
 
-      raceToolbar.innerHTML = `${trackButtons}<button id="pre-mode-btn" class="${preActive}" type="button">Pre</button>${raceButtons}`;
+      raceToolbar.innerHTML = `${trackButtons}<button id="pre-mode-btn" class="${preActive}" type="button">Pre</button>${raceButtons}<span class="race-time-tooltip" id="race-time-tooltip" role="status"></span>`;
+      const raceTimeTooltip = document.getElementById("race-time-tooltip");
+      let raceTimeTimer = null;
+      const showRaceTime = (button, temporary = false) => {
+        const rawTime = button.dataset.raceTime || "";
+        raceTimeTooltip.textContent = rawTime || "Time unavailable";
+        const toolbarBounds = raceToolbar.getBoundingClientRect();
+        const buttonBounds = button.getBoundingClientRect();
+        raceTimeTooltip.style.left = `${buttonBounds.left - toolbarBounds.left + buttonBounds.width / 2}px`;
+        raceTimeTooltip.style.top = `${buttonBounds.top - toolbarBounds.top}px`;
+        raceTimeTooltip.classList.add("visible");
+        if (raceTimeTimer) clearTimeout(raceTimeTimer);
+        if (temporary) raceTimeTimer = setTimeout(() => {
+          raceTimeTimer = null;
+          raceTimeTooltip.classList.remove("visible");
+        }, 2500);
+      };
+      const hideRaceTime = () => { raceTimeTooltip.classList.remove("visible"); };
 
       raceToolbar.querySelectorAll("[data-track]").forEach(button => {
         button.addEventListener("click", async () => {
+          if (!directorState.is_director) return;
+          const raceContextChanged = selectedTrack !== button.dataset.track || !preMode || selectedRaceId !== null;
           selectedTrack = button.dataset.track;
           selectedRaceId = null;
           preMode = true;
+          if (raceContextChanged) await invalidateDirectorSelectionContextForRaceChange();
           turnAutoOffForManualSelection();
           await loadOverview(searchInput.value);
         });
       });
 
       document.getElementById("pre-mode-btn").addEventListener("click", async () => {
+        if (!directorState.is_director) return;
+        const raceContextChanged = !preMode || selectedRaceId !== null;
         preMode = true;
         selectedRaceId = null;
+        if (raceContextChanged) await invalidateDirectorSelectionContextForRaceChange();
         turnAutoOffForManualSelection();
         saveViewerSettings();
         updateAutoControls();
@@ -761,9 +886,18 @@
       });
 
       raceToolbar.querySelectorAll("[data-race-id]").forEach(button => {
+        button.addEventListener("pointerenter", () => showRaceTime(button));
+        button.addEventListener("pointerleave", hideRaceTime);
+        button.addEventListener("focus", () => showRaceTime(button));
+        button.addEventListener("blur", () => { raceTimeTooltip.classList.remove("visible"); });
         button.addEventListener("click", async () => {
+          showRaceTime(button, true);
+          if (!directorState.is_director) return;
+          const nextRaceId = Number(button.dataset.raceId);
+          const raceContextChanged = preMode || selectedRaceId !== nextRaceId;
           preMode = false;
-          selectedRaceId = Number(button.dataset.raceId);
+          selectedRaceId = nextRaceId;
+          if (raceContextChanged) await invalidateDirectorSelectionContextForRaceChange();
           turnAutoOffForManualSelection();
           saveViewerSettings();
           updateAutoControls();
@@ -789,13 +923,13 @@
         const jockeyPersonId = validPersonId(entry.jockey_person_id);
         const trainers = (entry.trainer_people || []).filter(person => validPersonId(person.person_id) && person.name);
         if (jockeyPersonId) {
-          return `<button type="button" class="${classes}" data-select-person-id="${jockeyPersonId}" title="${escapeHtml(title)}" aria-label="${escapeHtml(`Horse ${number}, ${horseName}`)}">${number}</button>`;
+          return `<button type="button" class="${classes}" data-select-person-id="${jockeyPersonId}" data-select-horse-id="${entry.horse_id}" data-select-entity-type="jockey" title="${escapeHtml(title)}" aria-label="${escapeHtml(`Horse ${number}, ${horseName}`)}">${number}</button>`;
         }
         if (trainers.length === 1) {
-          return `<button type="button" class="${classes}" data-select-person-id="${validPersonId(trainers[0].person_id)}" title="${escapeHtml(title)}" aria-label="${escapeHtml(`Horse ${number}, ${horseName}; select trainer ${trainers[0].name}`)}">${number}</button>`;
+          return `<button type="button" class="${classes}" data-select-person-id="${validPersonId(trainers[0].person_id)}" data-select-horse-id="${entry.horse_id}" data-select-entity-type="trainer" title="${escapeHtml(title)}" aria-label="${escapeHtml(`Horse ${number}, ${horseName}; select trainer ${trainers[0].name}`)}">${number}</button>`;
         }
         if (trainers.length > 1) {
-          return `<details class="horse-number-choice"><summary class="${classes}" title="${escapeHtml(title)}" aria-label="${escapeHtml(`Horse ${number}, ${horseName}; choose trainer`)}">${number}</summary><div class="horse-number-choices"><span class="subtle">Choose trainer</span>${trainers.map(person => exactPersonButton(person, "")).join("")}</div></details>`;
+          return `<details class="horse-number-choice"><summary class="${classes}" title="${escapeHtml(title)}" aria-label="${escapeHtml(`Horse ${number}, ${horseName}; choose trainer`)}">${number}</summary><div class="horse-number-choices"><span class="subtle">Choose trainer</span>${trainers.map(person => exactPersonButton(person, "", entry.horse_id, "trainer")).join("")}</div></details>`;
         }
         return `<span class="${classes}" title="${escapeHtml(title)}" aria-disabled="true">${number}</span>`;
       }).join("");
@@ -973,8 +1107,7 @@
        return `Add To Race`;
     }
 
-    function renderPersonDetail(detail) {
-      selectedPersonId = detail.id;
+    function renderPersonDetail(detail, { director = directorState.is_director } = {}) {
       detailShell.classList.remove("empty-state");
       const alreadyInSelectedRace = !preMode && relevantRaceEntriesForPerson(detail).length > 0;
       const canAttachToMeeting = Boolean(lastOverview?.race_day && selectedTrack) && !alreadyInSelectedRace;
@@ -1036,6 +1169,11 @@
       }
       wireQuickLookSizeButton();
       document.getElementById("clear-selected-person").addEventListener("click", async () => {
+        if (!director) {
+          clearFollowerSelection();
+          renderEmptyQuickLook();
+          return;
+        }
         selectedPersonId = null;
         renderEmptyQuickLook();
         await syncViewerState({ clear_selected: true });
@@ -1174,15 +1312,16 @@
       // Preserve manual mode exactly. When Auto is already enabled, use its existing
       // evaluator after bootstrap, reconnect, or a runtime reset has been reconciled.
       await maybeAutoSelectRace();
+      updateDirectorPresentation(state.director);
       if (nextSelectedPersonId === null) {
-        if (selectedPersonId !== null) renderEmptyQuickLook();
+        if (selectedPersonId !== null && followerSelectedPersonId === null) renderEmptyQuickLook();
         selectedPersonId = null;
         if (lastOverview) renderOverview(lastOverview);
         needsAuthoritativeReconcile = false;
         return;
       }
       if (selectedPersonId !== nextSelectedPersonId) {
-        await loadPersonDetail(nextSelectedPersonId, { publishState: false, controller: statePollController });
+        await loadPersonDetail(nextSelectedPersonId, { publishState: false, controller: statePollController, authority: "director" });
       }
       needsAuthoritativeReconcile = false;
     }
@@ -1199,7 +1338,7 @@
       let shouldReconcile = forceReconcile || statePollForceRequested || syncLost || needsAuthoritativeReconcile;
       statePollForceRequested = false;
       try {
-        const response = await fetchWithTimeout("/api/viewer-state", { controller: statePollController });
+        const response = await fetchWithTimeout("/api/viewer-state", { controller: statePollController, headers: directorHeaders() });
         const state = await response.json();
         if (lastStateRuntimeId !== null && state.runtime_id && state.runtime_id !== lastStateRuntimeId) {
           shouldReconcile = true;
@@ -1207,6 +1346,7 @@
         lastStateRuntimeId = state.runtime_id || lastStateRuntimeId;
         noteStateSuccess();
         applyOperatorHighlight(state);
+        updateDirectorPresentation(state.director);
         if (shouldReconcile) await reconcileAuthoritativeViewerState(state);
       } catch (_) {
         if (!statePollForceRequested) noteStateFailure();
@@ -1228,16 +1368,19 @@
       await runStatePoll(true);
     }
 
-    async function syncViewerState(extra = {}) {
+    async function syncViewerState(extra = {}, { autoTransition = false } = {}) {
+      if (!autoTransition && !directorState.is_director) return false;
+      const mutationId = autoTransition ? ++autoMutationId : ++directorMutationId;
       try {
         const response = await fetchWithTimeout("/api/viewer-state", {
           method: "POST",
-          headers: { "Content-Type": "application/json" },
+          headers: autoTransition ? { "Content-Type": "application/json" } : directorHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             selected_track: selectedTrack,
             selected_race_id: selectedRaceId,
             pre_mode: preMode,
             race_date: raceDateOverride || selectedRaceDate || lastOverview?.race_day || null,
+            ...(autoTransition ? { auto_transition: true, auto_mutation_id: mutationId } : { mutation_id: mutationId }),
             ...extra,
           }),
         });
@@ -1245,9 +1388,17 @@
         lastStateRuntimeId = state.runtime_id || lastStateRuntimeId;
         noteStateSuccess();
         applyOperatorHighlight(state);
+        updateDirectorPresentation(state.director);
         return true;
       } catch (_) {
-        needsAuthoritativeReconcile = true;
+        const currentMutation = autoTransition
+          ? mutationId === autoMutationId
+          : mutationId === directorMutationId;
+        if (currentMutation) {
+          needsAuthoritativeReconcile = true;
+          if (!autoTransition) updateDirectorPresentation({ active: true, is_director: false });
+          window.setTimeout(() => reconnectNow(), 0);
+        }
         noteStateFailure();
         return false;
       }
@@ -1276,7 +1427,7 @@
         race_date: overview.race_day || raceDateOverride || selectedRaceDate || null,
       };
       const stateKey = JSON.stringify(statePayload);
-      if (stateKey !== lastPublishedStateKey) {
+      if (directorState.is_director && stateKey !== lastPublishedStateKey) {
         lastPublishedStateKey = stateKey;
         if (publishState) await syncViewerState(statePayload);
       }
@@ -1300,7 +1451,7 @@
         if (preMode && !selectedRaceId) return;
         preMode = true;
         selectedRaceId = null;
-        await syncViewerState({ selected_race_id: null, pre_mode: true, selected_track: selectedTrack, race_date: overview.race_day || null });
+        await syncViewerState({ clear_selection_context: true, selected_race_id: null, pre_mode: true, selected_track: selectedTrack, race_date: overview.race_day || null }, { autoTransition: true });
         const params = new URLSearchParams();
         if (searchInput.value) params.set("search", searchInput.value);
         if (selectedTrack) params.set("track", selectedTrack);
@@ -1315,7 +1466,7 @@
       if (!race || (selectedRaceId === race.id && !preMode)) return;
       preMode = false;
       selectedRaceId = race.id;
-      await syncViewerState({ selected_race_id: selectedRaceId, pre_mode: false, selected_track: selectedTrack, race_date: overview.race_day || null });
+      await syncViewerState({ clear_selection_context: true, selected_race_id: selectedRaceId, pre_mode: false, selected_track: selectedTrack, race_date: overview.race_day || null }, { autoTransition: true });
       const params = new URLSearchParams();
       if (searchInput.value) params.set("search", searchInput.value);
       if (selectedTrack) params.set("track", selectedTrack);
@@ -1326,21 +1477,30 @@
       if (response.ok) renderOverview(await response.json());
     }
 
-    async function loadPersonDetail(personId, { publishState = true, controller = null } = {}) {
+    async function loadPersonDetail(personId, { publishState = true, controller = null, authority = null, horseId = null, entityType = "person" } = {}) {
       const requestId = ++detailRequestId;
-      selectedPersonId = Number(personId);
+      const director = authority === "director" || (authority === null && directorState.is_director);
+      if (director) selectedPersonId = Number(personId);
+      else setFollowerSelection(personId);
       if (lastOverview) renderOverview(lastOverview);
+      renderQuickLookLoading(personId);
+      if (publishState && director && !await syncViewerState({ selected_person_id: Number(personId), selected_horse_id: horseId, selected_entity_type: entityType })) {
+        return;
+      }
       const params = new URLSearchParams();
       if (lastOverview?.race_day) params.set("race_date", lastOverview.race_day);
       if (selectedTrack) params.set("track", selectedTrack);
-      const response = await fetchWithTimeout(
-        `/api/people/${personId}${params.toString() ? `?${params}` : ""}`,
-        controller ? { controller } : {},
-      );
-      const detail = await response.json();
-      if (requestId !== detailRequestId) return;
-      renderPersonDetail(detail);
-      if (publishState) await syncViewerState({ selected_person_id: Number(personId) });
+      try {
+        const response = await fetchWithTimeout(
+          `/api/people/${personId}${params.toString() ? `?${params}` : ""}`,
+          controller ? { controller } : {},
+        );
+        const detail = await response.json();
+        if (requestId !== detailRequestId) return;
+        renderPersonDetail(detail, { director });
+      } catch (_) {
+        if (requestId === detailRequestId) renderQuickLookFailure(personId);
+      }
     }
 
     function updateRoleButtons() {
@@ -1389,6 +1549,7 @@
     searchInput.addEventListener("input", () => loadOverview(searchInput.value));
     imageVisibilityToggle.addEventListener("click", saveImageVisibilityPreference);
     syncReconnectButton.addEventListener("click", reconnectNow);
+    directorControlButton.addEventListener("click", takeDirectorControl);
     let wakeLockSentinel = null;
     let wakeLockRequestPromise = null;
     async function acquireWakeLockForFullscreen() {

@@ -56,7 +56,7 @@ class Pass21HorseNumberChipConsistencyTest(unittest.TestCase):
         ]
         self.assertIn('class="horse-number-choice"', chooser)
         self.assertIn('class="horse-number-choices"', chooser)
-        self.assertIn('trainers.map(person => exactPersonButton(person, ""))', chooser)
+        self.assertIn('trainers.map(person => exactPersonButton(person, "", entry.horse_id, "trainer"))', chooser)
 
     def test_no_person_chip_is_disabled_and_keeps_its_tooltip(self):
         fallback = self.renderer[self.renderer.index('return `<span') :]

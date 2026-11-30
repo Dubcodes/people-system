@@ -11,7 +11,7 @@ from sqlalchemy import inspect, text
 from database import Base, SessionLocal, engine
 from loveracing_importer.services import cleanup_loveracing_import_artifacts, maybe_run_due_auto_load
 from models import Alias, Absence, AuditEvent, FramePullImport, Horse, HorsePerson, Image, LoveracingImportRun, ManualAttendee, PendingImage, Person, PersonRole, PersonStable, Race, RaceCourse, RaceEntry, RaceMeeting, Role, Stable, SystemSetting, TrackAlias
-from routers import admin, frame_pull, horses, ingest, loveracing, people, race, state
+from routers import admin, connections, frame_pull, horses, ingest, loveracing, people, race, state
 from services.backup_service import maybe_create_weekly_auto_backup
 from services.ingest_service import backfill_image_hashes
 BASE_DIR = Path(__file__).resolve().parent
@@ -243,6 +243,11 @@ def settings_page():
     return FileResponse(STATIC_DIR / "settings.html")
 
 
+@app.get("/connections", include_in_schema=False)
+def connections_page():
+    return FileResponse(STATIC_DIR / "connections.html")
+
+
 @app.get("/loveracing", include_in_schema=False)
 def loveracing_page():
     return FileResponse(STATIC_DIR / "loveracing.html")
@@ -286,6 +291,7 @@ app.include_router(loveracing.router)
 app.include_router(state.router)
 app.include_router(horses.router)
 app.include_router(admin.router)
+app.include_router(connections.router)
 
 app.mount("/images", StaticFiles(directory=str(IMAGES_DIR)), name="images")
 app.mount("/pending_images", StaticFiles(directory=str(PENDING_IMAGES_DIR)), name="pending-images")

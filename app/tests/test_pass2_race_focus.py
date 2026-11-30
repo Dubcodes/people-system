@@ -68,7 +68,7 @@ class Pass2ViewerSourceTest(unittest.TestCase):
 
     def test_exact_person_controls_share_the_canonical_viewer_selection_path(self):
         self.assertIn('event.target.closest("[data-select-person-id]")', self.viewer)
-        self.assertIn("loadPersonDetail(personId)", self.viewer)
+        self.assertIn('loadPersonDetail(personId, { horseId: validPersonId(control.dataset.selectHorseId), entityType: control.dataset.selectEntityType || "person" })', self.viewer)
         self.assertIn("jockey_person_id", self.viewer)
         self.assertIn("trainer_people", self.viewer)
 

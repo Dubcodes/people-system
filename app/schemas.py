@@ -99,6 +99,7 @@ class RacePickerItem(BaseModel):
     label: str
     race_number: int
     track: str
+    start_time: Optional[str] = None
 
 
 class ViewerOverview(BaseModel):

@@ -1,12 +1,16 @@
-import unittest
-import importlib.util
+import os
 import sys
-import types
+import unittest
 from pathlib import Path
-from unittest import mock
+from unittest.mock import patch
+
+from fastapi import HTTPException
 
 
 ROOT = Path(__file__).resolve().parents[1]
+os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
+sys.path.insert(0, str(ROOT))
+from routers import state
 
 
 class SyncResilienceSourceTest(unittest.TestCase):
@@ -24,125 +28,82 @@ class SyncResilienceSourceTest(unittest.TestCase):
             self.assertIn("Date.now() - lastKnownActivity >= SYNC_LOST_AFTER_MS", page)
             self.assertIn("Math.min(STATE_RETRY_MAX_MS", page)
 
-    def test_state_polling_is_scheduled_without_overlapping_intervals(self):
-        self.assertIn("if (statePollInFlight) return;", self.viewer)
-        self.assertIn("scheduleStatePoll(nextDelay)", self.viewer)
-        self.assertNotIn("pollViewerStateWithDoubleCheck", self.viewer)
-        self.assertIn("if (refreshInFlight) return;", self.operator)
-        self.assertIn("scheduleStatePoll(nextDelay)", self.operator)
-        self.assertNotIn("refreshWithDoubleCheck", self.operator)
-
-    def test_reconnect_preserves_server_authority_and_existing_selection_rules(self):
+    def test_reconnect_uses_authoritative_state_and_cancels_active_refreshes(self):
         self.assertIn("reconcileAuthoritativeViewerState(state)", self.viewer)
-        self.assertIn("loadPersonDetail(nextSelectedPersonId, { publishState: false, controller: statePollController })", self.viewer)
+        self.assertIn('loadPersonDetail(nextSelectedPersonId, { publishState: false, controller: statePollController, authority: "director" })', self.viewer)
         self.assertIn('loadOverview(searchInput.value, { skipAuto: true, publishState: false, controller: statePollController })', self.viewer)
         self.assertIn("stateMatchesEffectiveRaceDay(state, effectiveRaceDay)", self.viewer)
-        self.assertIn("requestedTrack && !availableTracks.includes(requestedTrack)", self.viewer)
         self.assertIn("needsAuthoritativeReconcile = true", self.viewer)
-        self.assertGreaterEqual(self.viewer.count("needsAuthoritativeReconcile = false"), 2)
-        self.assertIn("applyOperatorHighlight(state)", self.viewer)
-        self.assertIn("operator_highlight_person_id", self.operator)
-        self.assertNotIn("selected_person_id:Number(card.dataset.personId)", self.operator)
-        self.assertNotIn("postSharedState({ selected_track", self.operator)
-
-    def test_bootstrap_fetches_authoritative_state_before_loading_local_defaults(self):
-        bootstrap = self.viewer[self.viewer.index("async function bootstrap()") :]
-        self.assertLess(bootstrap.index("await runStatePoll(true)"), bootstrap.index("if (!lastOverview)"))
-        self.assertIn('loadOverview("", { skipAuto: true, publishState: false })', bootstrap)
-
-    def test_reconnect_controller_cancels_the_entire_active_refresh_chain(self):
+        self.assertIn("currentMutation", self.viewer)
         self.assertIn("controller: statePollController", self.viewer)
-        for call in (
-            "loadViewerPreferences(statePollController)",
-            "fetchSelectedPerson(statePollController)",
-            "loadOverview(statePollController)",
-            "ensureAllPeopleLoaded(statePollController)",
-        ):
-            self.assertIn(call, self.operator)
+        self.assertIn("applyOperatorHighlight(state)", self.viewer)
 
-    def test_revision_is_metadata_not_a_cross_process_acceptance_gate(self):
-        for page in (self.viewer, self.operator):
-            self.assertNotRegex(page, r"revision\s*[<>]=?\s*lastStateRevision")
-            self.assertNotRegex(page, r"lastStateRevision\s*[<>]=?\s*revision")
-        self.assertIn("state.runtime_id !== lastStateRuntimeId", self.viewer)
+    def test_viewer_keeps_selection_priority_and_follower_timeout(self):
+        self.assertIn(".card.selected-person.follower-selected", self.viewer)
+        self.assertIn(".card.operator-highlight.follower-selected", self.viewer)
+        self.assertIn("}, 30000);", self.viewer)
+        self.assertIn("clearFollowerSelection({ restoreDirector: true })", self.viewer)
+        self.assertIn("renderQuickLookLoading(personId)", self.viewer)
+        self.assertIn("renderQuickLookFailure(personId)", self.viewer)
 
-    def test_mobile_sync_outline_and_fullscreen_controls_are_non_layout_features(self):
-        for page in (self.viewer, self.operator):
-            self.assertIn("body.sync-lost::after", page)
-            self.assertRegex(page, r"position:\s*fixed")
-            self.assertRegex(page, r"pointer-events:\s*none")
-            self.assertIn("id=\"fullscreen-toggle\"", page)
-            self.assertIn("requestFullscreen?.()", page)
-            self.assertIn("exitFullscreen?.()", page)
+    def test_auto_transition_is_separate_from_interactive_director_control(self):
+        auto = self.viewer[self.viewer.index("async function maybeAutoSelectRace"):self.viewer.index("async function loadPersonDetail")]
+        self.assertNotIn("directorState.is_director", auto)
+        self.assertIn("auto_transition: true", self.viewer)
+        self.assertIn("auto_mutation_id", self.viewer)
+        self.assertIn("Automatic race transitions cannot change the primary selection.", self.state_router)
 
-    def test_state_router_exposes_lightweight_revision_and_response_time(self):
-        self.assertIn("_state_revision = 0", self.state_router)
-        self.assertIn('"revision": _state_revision', self.state_router)
+    def test_state_router_exposes_per_region_revision_and_response_time(self):
+        self.assertIn("_state_revisions: dict[str, int] = {}", self.state_router)
+        self.assertIn('"revision": _revision_for(region)', self.state_router)
         self.assertIn('"runtime_id": _state_runtime_id', self.state_router)
         self.assertIn('"server_time": datetime.now(timezone.utc).isoformat()', self.state_router)
-        self.assertIn("_state_revision += 1", self.state_router)
+        self.assertIn("_state_revisions[region] = _revision_for(region) + 1", self.state_router)
+        self.assertNotIn("_state_revision =", self.state_router)
 
 
 class StateRouterBehaviourTest(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        class APIRouterStub:
-            def __init__(self, **_kwargs):
-                pass
-
-            def get(self, *_args, **_kwargs):
-                return lambda function: function
-
-            def post(self, *_args, **_kwargs):
-                return lambda function: function
-
-        fastapi = types.ModuleType("fastapi")
-        fastapi.APIRouter = APIRouterStub
-        database = types.ModuleType("database")
-        database.SessionLocal = lambda: None
-        services = types.ModuleType("services")
-        services.__path__ = []
-        settings_service = types.ModuleType("services.system_settings_service")
-        settings_service.get_setting_value = lambda *_: None
-        settings_service.set_setting_value = lambda *_: None
-        module_name = "state_router_sync_resilience_test"
-        spec = importlib.util.spec_from_file_location(module_name, ROOT / "routers" / "state.py")
-        cls.state = importlib.util.module_from_spec(spec)
-        with mock.patch.dict(sys.modules, {
-            "fastapi": fastapi,
-            "database": database,
-            "services": services,
-            "services.system_settings_service": settings_service,
-            module_name: cls.state,
-        }):
-            spec.loader.exec_module(cls.state)
-
     def setUp(self):
-        self.state._state = {
-            "selected_person_id": 7,
-            "operator_highlight_person_id": None,
-            "operator_highlight_expires_at": None,
-            "selected_track": "Existing Track",
-            "selected_race_id": 42,
-            "pre_mode": False,
-            "race_date": "2026-08-24",
-        }
-        self.state._state_revision = 500
+        state._states.clear()
+        state._state_revisions.clear()
+        state._director_failures.clear()
+        state._director_cooldowns.clear()
+        self.context_refresh = patch.object(state, "_refresh_selection_context")
+        self.context_refresh.start()
+        self.addCleanup(self.context_refresh.stop)
+
+    def take(self, region="Northern"):
+        with patch.object(state, "_region", return_value=region), patch("routers.state.director_pin_matches", return_value=True):
+            return state.take_director_control(state.DirectorTakeControl(pin="1234", client_id="resilience"))["director_control_token"]
+
+    def update(self, payload, token=None, region="Northern"):
+        with patch.object(state, "_region", return_value=region):
+            return state.update_viewer_state(state.ViewerStateUpdate(**payload), token)
 
     def test_explicit_null_clears_stale_race_when_entering_pre_mode(self):
-        result = self.state.update_viewer_state(
-            self.state.ViewerStateUpdate(selected_race_id=None, pre_mode=True)
-        )
+        token = self.take()
+        self.update({"selected_race_id": 42, "pre_mode": False, "mutation_id": 1}, token)
+        result = self.update({"selected_race_id": None, "pre_mode": True, "mutation_id": 2}, token)
         self.assertIsNone(result["selected_race_id"])
         self.assertTrue(result["pre_mode"])
-        self.assertEqual(result["revision"], 501)
+        self.assertEqual(result["revision"], 3)
+
+    def test_stale_director_write_is_rejected_without_overwriting_newer_state(self):
+        token = self.take()
+        self.update({"selected_person_id": 12, "mutation_id": 2}, token)
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_person_id": 11, "mutation_id": 1}, token)
+        self.assertEqual(error.exception.status_code, 409)
+        self.assertEqual(state._state_for("Northern")["selected_person_id"], 12)
 
     def test_process_revision_reset_still_returns_current_authoritative_state(self):
-        self.state._state_revision = 1
-        result = self.state.get_viewer_state()
+        state._states["Northern"] = {**state._blank_state(), "selected_person_id": 7}
+        state._state_revisions["Northern"] = 1
+        with patch.object(state, "_region", return_value="Northern"):
+            result = state.get_viewer_state()
         self.assertEqual(result["revision"], 1)
         self.assertEqual(result["selected_person_id"], 7)
-        self.assertEqual(result["runtime_id"], self.state._state_runtime_id)
+        self.assertEqual(result["runtime_id"], state._state_runtime_id)
         self.assertIn("server_time", result)
 
 

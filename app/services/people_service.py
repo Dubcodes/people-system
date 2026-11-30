@@ -527,7 +527,7 @@ def get_viewer_overview(db: Session, search: Optional[str] = None, race_id: Opti
     meeting = None
     if visible_races and visible_races[0].meeting_id:
         meeting = db.query(RaceMeeting).filter(RaceMeeting.id == visible_races[0].meeting_id).first()
-    picker_items = [RacePickerItem(id=race.id, label=f"R{race.race_number}", race_number=race.race_number, track=race.track) for race in visible_races]
+    picker_items = [RacePickerItem(id=race.id, label=f"R{race.race_number}", race_number=race.race_number, track=race.track, start_time=race.start_time) for race in visible_races]
 
     selected_race = None
     if not pre_mode:

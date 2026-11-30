@@ -1,51 +1,11 @@
+import os
 import sys
 import types
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-
-
-class DummyModel:
-    pass
-
-
-sys.modules.setdefault("sqlalchemy.orm", types.SimpleNamespace(Session=object, joinedload=lambda *_args, **_kwargs: None))
-sys.modules.setdefault(
-    "models",
-    types.SimpleNamespace(
-        Alias=DummyModel,
-        Horse=DummyModel,
-        HorsePerson=DummyModel,
-        LoveracingImportRun=DummyModel,
-        ManualAttendee=DummyModel,
-        Person=DummyModel,
-        PersonRole=DummyModel,
-        Race=DummyModel,
-        RaceCourse=DummyModel,
-        RaceEntry=DummyModel,
-        RaceMeeting=DummyModel,
-        Role=DummyModel,
-    ),
-)
-sys.modules.setdefault("services.audit_service", types.SimpleNamespace(record_audit_event=lambda *_args, **_kwargs: None))
-sys.modules.setdefault(
-    "services.region_service",
-    types.SimpleNamespace(
-        allowed_regions=lambda: ["Northern"],
-        default_region=lambda: "Northern",
-        normalize_region=lambda value: value,
-    ),
-)
-sys.modules.setdefault(
-    "services.system_settings_service",
-    types.SimpleNamespace(
-        get_setting_value_safe=lambda *_args, **_kwargs: None,
-        get_setting_value=lambda *_args, **_kwargs: None,
-        set_setting_value=lambda *_args, **_kwargs: None,
-    ),
-)
-sys.modules.setdefault("services.time_service", types.SimpleNamespace(local_now=lambda: None, local_today=lambda: None))
+os.environ.setdefault("DATABASE_URL", "sqlite://")
 
 from loveracing_importer.models import ParsedMeeting, ParsedRace, ParsedRunner
 from loveracing_importer.services import _auto_loader_lock, _detail_race_matches_overview, _evidence_backed_racing_role, _has_conflicting_racing_role, _match_discovered_course, _race_needs_detail_page, _should_preserve_existing_result_entries
