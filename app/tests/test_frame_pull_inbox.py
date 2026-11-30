@@ -116,6 +116,22 @@ class FramePullInboxTests(unittest.TestCase):
         self.assertEqual(row["suggested_matches"], [{"id": self.person.id, "name": "Ryan Foote"}])
         self.assertEqual(self.db.query(FramePullImport).count(), 0)
 
+    def test_read_routes_require_edit_pin_when_the_gate_is_not_overridden(self):
+        self.client.app.dependency_overrides.pop(frame_pull.require_edit_pin)
+        with patch("services.auth_service.get_setting_value_safe", return_value=None), patch.dict(os.environ, {}, clear=True):
+            paths = ("/api/frame-pull/status", "/api/frame-pull/inbox", "/api/frame-pull/groups/7", "/api/frame-pull/groups/7/portrait", "/api/frame-pull/interviews/9/portrait")
+            for path in paths:
+                self.assertEqual(self.client.get(path).status_code, 401)
+            for path in paths:
+                self.assertEqual(self.client.get(path, headers={"X-Admin-Pin": "4321"}).status_code, 200)
+
+    def test_browser_requests_use_edit_header_and_keep_token_server_side(self):
+        page = (Path(__file__).resolve().parents[1] / "static" / "frame_pull.html").read_text(encoding="utf-8")
+        self.assertIn("window.adminHeaders", page)
+        self.assertIn("data-portrait-url", page)
+        self.assertIn("loadPortraits", page)
+        self.assertNotIn("FRAME_PULL_API_TOKEN", page)
+
     def test_inbox_query_filters_support_frame_pull_deep_link(self):
         self.assertEqual(len(self.client.get('/api/frame-pull/inbox?name=Ryan%20Foote&track=Cambridge&state=ready').json()['items']), 1)
         self.assertEqual(self.client.get('/api/frame-pull/inbox?name=Someone%20Else&state=ready').json()['items'], [])

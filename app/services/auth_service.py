@@ -21,7 +21,7 @@ def _regional_setting_value(base_key: str) -> str | None:
 
 
 def admin_pin() -> str:
-    return _regional_setting_value("admin_pin") or os.getenv("ADMIN_PIN", "4321")
+    return _regional_setting_value("admin_pin") or os.getenv("ADMIN_PIN") or "4321"
 
 
 def edit_pin() -> str:
@@ -29,7 +29,7 @@ def edit_pin() -> str:
 
 
 def master_admin_pin() -> str:
-    return _regional_setting_value("master_admin_pin") or os.getenv("MASTER_ADMIN_PIN", "54321")
+    return _regional_setting_value("master_admin_pin") or os.getenv("MASTER_ADMIN_PIN") or "54321"
 
 
 def director_control_pin(region: str | None = None) -> str:
@@ -43,14 +43,8 @@ def director_pin_matches(value: str | None, region: str | None = None) -> bool:
 
 
 def require_edit_pin(x_admin_pin: str | None = Header(default=None)) -> None:
-    accepted = {
-        edit_pin(),
-        admin_pin(),
-        master_admin_pin(),
-        os.getenv("EDIT_PIN") or "",
-        os.getenv("ADMIN_PIN", "4321"),
-        os.getenv("MASTER_ADMIN_PIN", "54321"),
-    }
+    # A configured credential replaces its fallback; never retain published defaults.
+    accepted = {edit_pin(), master_admin_pin()}
     if x_admin_pin not in accepted:
         raise HTTPException(status_code=401, detail="Edit PIN required")
 
@@ -60,9 +54,5 @@ def require_admin_pin(x_admin_pin: str | None = Header(default=None)) -> None:
 
 
 def require_master_admin_pin(x_admin_pin: str | None = Header(default=None)) -> None:
-    accepted = {
-        master_admin_pin(),
-        os.getenv("MASTER_ADMIN_PIN", "54321"),
-    }
-    if x_admin_pin not in accepted:
+    if x_admin_pin != master_admin_pin():
         raise HTTPException(status_code=401, detail="Master PIN required")

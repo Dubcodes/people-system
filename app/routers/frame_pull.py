@@ -60,7 +60,7 @@ def _bridge_error(exc: FramePullError) -> HTTPException:
 
 
 @router.get("/status")
-def status(client: FramePullClient = Depends(get_client)) -> dict:
+def status(client: FramePullClient = Depends(get_client), _: None = Depends(require_edit_pin)) -> dict:
     if not client.configured:
         return {"state": "unconfigured", "message": "Frame Pull connection is not configured."}
     try:
@@ -80,6 +80,7 @@ def inbox(
     name: str | None = None,
     db: Session = Depends(get_db),
     client: FramePullClient = Depends(get_client),
+    _: None = Depends(require_edit_pin),
 ) -> dict:
     try:
         groups = client.list_people(race_day_id=race_day_id, review_status="approved")
@@ -122,7 +123,7 @@ def inbox(
 
 
 @router.get("/groups/{group_id}")
-def group_detail(group_id: int, db: Session = Depends(get_db), client: FramePullClient = Depends(get_client)) -> dict:
+def group_detail(group_id: int, db: Session = Depends(get_db), client: FramePullClient = Depends(get_client), _: None = Depends(require_edit_pin)) -> dict:
     try:
         group = client.get_person_group(group_id)
     except FramePullError as exc:
@@ -133,7 +134,7 @@ def group_detail(group_id: int, db: Session = Depends(get_db), client: FramePull
 
 
 @router.get("/groups/{group_id}/portrait")
-def portrait_proxy(group_id: int, client: FramePullClient = Depends(get_client)) -> Response:
+def portrait_proxy(group_id: int, client: FramePullClient = Depends(get_client), _: None = Depends(require_edit_pin)) -> Response:
     try:
         portrait = client.download_portrait(group_id)
     except FramePullError as exc:
@@ -188,7 +189,7 @@ def import_group(group_id: int, body: dict, db: Session = Depends(get_db), clien
 
 
 @router.get("/interviews/{interview_id}/portrait")
-def interview_portrait_proxy(interview_id: int, client: FramePullClient = Depends(get_client)) -> Response:
+def interview_portrait_proxy(interview_id: int, client: FramePullClient = Depends(get_client), _: None = Depends(require_edit_pin)) -> Response:
     try:
         portrait = client.download_interview_portrait(interview_id)
     except FramePullError as exc:

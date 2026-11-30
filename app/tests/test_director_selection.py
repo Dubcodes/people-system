@@ -97,6 +97,11 @@ class DirectorSelectionStateTest(unittest.TestCase):
                 state.take_director_control(state.DirectorTakeControl(pin="0000", client_id="viewer-a"))
             self.assertEqual(error.exception.status_code, 429)
 
+    def test_director_override_replaces_default_pin(self):
+        with patch("services.auth_service.get_setting_value_safe", side_effect=lambda key: "2468" if key == "director_control_pin:northern" else None), patch.dict(os.environ, {}, clear=True):
+            self.assertTrue(director_pin_matches("2468", "Northern"))
+            self.assertFalse(director_pin_matches("1234", "Northern"))
+
     def test_director_pin_limit_is_scoped_to_client_and_region(self):
         with patch.object(state, "_region", return_value="Northern"), patch("routers.state.director_pin_matches", return_value=False):
             for _ in range(state.DIRECTOR_FAILURE_LIMIT):
