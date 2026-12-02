@@ -50,6 +50,7 @@ def _blank_state() -> dict:
             "operator_highlight_person_id": None, "operator_highlight_expires_at": None,
             "selected_track": None, "selected_race_id": None, "pre_mode": True, "race_date": None,
             "director_token": None, "director_lease_expires_at": None,
+            "auto_control_token": None,
             "director_mutation_id": 0, "auto_mutation_id": 0,
             "selection_context": None}
 
@@ -115,6 +116,16 @@ def _is_director(region: str, token: str | None, *, renew: bool = False) -> bool
     return valid
 
 
+def _has_auto_control(region: str, token: str | None) -> bool:
+    """The Auto capability survives an interactive Director lease expiry.
+
+    It is runtime-only and is replaced whenever control is taken, so a former
+    controller cannot continue automatic progression after a takeover.
+    """
+    state = _state_for(region)
+    return bool(token and state["auto_control_token"] and token == state["auto_control_token"])
+
+
 def _serialise_state(region: str, token: str | None = None) -> dict:
     _prune(region)
     state = _state_for(region)
@@ -123,7 +134,7 @@ def _serialise_state(region: str, token: str | None = None) -> dict:
     is_director = _is_director(region, token, renew=True)
     payload = {key: value for key, value in state.items()
                if key not in {"operator_highlight_expires_at", "director_token", "director_lease_expires_at",
-                              "director_mutation_id", "auto_mutation_id", "selection_context"}}
+                              "auto_control_token", "director_mutation_id", "auto_mutation_id", "selection_context"}}
     payload.update({
         "region": region,
         "operator_highlight_expires_at": state["operator_highlight_expires_at"].isoformat() if state["operator_highlight_expires_at"] else None,
@@ -170,10 +181,16 @@ def take_director_control(payload: DirectorTakeControl):
     _director_cooldowns.pop(throttle_key, None)
     state = _state_for(region)
     state["director_token"] = token_urlsafe(24)
+    state["auto_control_token"] = token_urlsafe(24)
     state["director_lease_expires_at"] = now + timedelta(seconds=DIRECTOR_LEASE_SECONDS)
     state["director_mutation_id"] = 0
+    state["auto_mutation_id"] = 0
     _increment_revision(region)
-    return {"director_control_token": state["director_token"], "state": _serialise_state(region, state["director_token"])}
+    return {
+        "director_control_token": state["director_token"],
+        "auto_control_token": state["auto_control_token"],
+        "state": _serialise_state(region, state["director_token"]),
+    }
 
 
 @router.get("/preferences")
@@ -198,7 +215,11 @@ def update_viewer_preferences(payload: ViewerPreferencesUpdate):
 
 
 @router.post("")
-def update_viewer_state(payload: ViewerStateUpdate, x_director_control: str | None = Header(default=None)):
+def update_viewer_state(
+    payload: ViewerStateUpdate,
+    x_director_control: str | None = Header(default=None),
+    x_auto_control: str | None = Header(default=None),
+):
     region, state = _region(), _state_for(_region())
     for key, value in _blank_state().items():
         state.setdefault(key, value)
@@ -208,8 +229,11 @@ def update_viewer_state(payload: ViewerStateUpdate, x_director_control: str | No
     director_fields = {"selected_person_id", "selected_entity_type", "selected_horse_id", "selected_track", "selected_race_id", "pre_mode", "race_date"}
     changes_primary = payload.clear_selected or payload.clear_selection_context or bool(director_fields & set(fields_set))
     if payload.auto_transition:
-        if payload.clear_selected or any(field in fields_set for field in {"selected_person_id", "selected_entity_type", "selected_horse_id"}):
-            raise HTTPException(status_code=403, detail="Automatic race transitions cannot change the primary selection.")
+        auto_fields = {"auto_transition", "auto_mutation_id", "selected_track", "selected_race_id", "pre_mode", "race_date", "clear_selection_context"}
+        if not _has_auto_control(region, x_auto_control):
+            raise HTTPException(status_code=403, detail="Valid Auto Control is required for automatic race transitions.")
+        if set(fields_set) - auto_fields:
+            raise HTTPException(status_code=403, detail="Automatic race transitions may only change the race context.")
         if payload.auto_mutation_id is None or payload.auto_mutation_id <= state["auto_mutation_id"]:
             raise HTTPException(status_code=409, detail="Stale automatic race transition ignored.")
         state["auto_mutation_id"] = payload.auto_mutation_id

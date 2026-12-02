@@ -1,6 +1,7 @@
 import os
 import sys
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -23,16 +24,19 @@ class DirectorSelectionStateTest(unittest.TestCase):
         self.context_refresh.start()
         self.addCleanup(self.context_refresh.stop)
 
-    def take(self, region="Northern"):
+    def take_response(self, region="Northern", client_id="viewer-a"):
         with patch.object(state, "_region", return_value=region), patch("routers.state.director_pin_matches", return_value=True):
-            return state.take_director_control(state.DirectorTakeControl(pin="1234", client_id="viewer-a"))["director_control_token"]
+            return state.take_director_control(state.DirectorTakeControl(pin="1234", client_id=client_id))
 
-    def update(self, payload, token, region="Northern"):
+    def take(self, region="Northern", client_id="viewer-a"):
+        return self.take_response(region, client_id)["director_control_token"]
+
+    def update(self, payload, token=None, auto_token=None, region="Northern"):
         if not payload.get("auto_transition"):
             self.mutation_id += 1
             payload.setdefault("mutation_id", self.mutation_id)
         with patch.object(state, "_region", return_value=region):
-            return state.update_viewer_state(state.ViewerStateUpdate(**payload), token)
+            return state.update_viewer_state(state.ViewerStateUpdate(**payload), token, auto_token)
 
     def test_r4_a_then_r5_b_is_one_atomic_primary_selection_then_clear(self):
         token = self.take()
@@ -67,11 +71,102 @@ class DirectorSelectionStateTest(unittest.TestCase):
             self.update({"selected_person_id": 7}, "not-a-director")
         self.assertEqual(error.exception.status_code, 403)
 
-    def test_auto_transition_can_change_race_without_a_director_but_not_person(self):
-        self.update({"selected_race_id": 7, "pre_mode": False, "auto_transition": True, "auto_mutation_id": 1}, None)
-        self.assertEqual(state._state_for("Northern")["selected_race_id"], 7)
+    def test_unauthenticated_auto_transition_is_rejected(self):
         with self.assertRaises(HTTPException) as error:
-            self.update({"selected_person_id": 4, "auto_transition": True, "auto_mutation_id": 2}, None)
+            self.update({"selected_race_id": 7, "pre_mode": False, "auto_transition": True, "auto_mutation_id": 1})
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_invalid_auto_token_is_rejected(self):
+        self.take_response()
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_race_id": 7, "pre_mode": False, "auto_transition": True, "auto_mutation_id": 1}, auto_token="not-an-auto-token")
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_valid_auto_token_changes_race_state(self):
+        auto_token = self.take_response()["auto_control_token"]
+        self.update({"selected_race_id": 7, "pre_mode": False, "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
+        self.assertEqual(state._state_for("Northern")["selected_race_id"], 7)
+
+    def test_auto_token_remains_valid_after_director_lease_expiry(self):
+        response = self.take_response()
+        state._state_for("Northern")["director_lease_expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+        self.update({"selected_race_id": 7, "pre_mode": False, "auto_transition": True, "auto_mutation_id": 1}, auto_token=response["auto_control_token"])
+        self.assertEqual(state._state_for("Northern")["selected_race_id"], 7)
+
+    def test_expired_director_token_cannot_mutate_manually(self):
+        response = self.take_response()
+        state._state_for("Northern")["director_lease_expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_person_id": 4}, response["director_control_token"])
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_auto_token_cannot_set_selected_person(self):
+        auto_token = self.take_response()["auto_control_token"]
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_person_id": 4, "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_auto_token_cannot_set_selected_entity_type(self):
+        auto_token = self.take_response()["auto_control_token"]
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_entity_type": "horse", "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_auto_token_cannot_set_selected_horse(self):
+        auto_token = self.take_response()["auto_control_token"]
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_horse_id": 4, "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_auto_token_cannot_clear_primary_person(self):
+        response = self.take_response()
+        self.update({"selected_person_id": 4}, response["director_control_token"])
+        with self.assertRaises(HTTPException) as error:
+            self.update({"clear_selected": True, "auto_transition": True, "auto_mutation_id": 1}, auto_token=response["auto_control_token"])
+        self.assertEqual(error.exception.status_code, 403)
+        self.assertEqual(state._state_for("Northern")["selected_person_id"], 4)
+
+    def test_auto_token_cannot_mutate_operator_highlight(self):
+        auto_token = self.take_response()["auto_control_token"]
+        with self.assertRaises(HTTPException) as error:
+            self.update({"operator_highlight_person_id": 4, "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
+        self.assertEqual(error.exception.status_code, 403)
+
+    def test_stale_auto_mutation_is_rejected(self):
+        auto_token = self.take_response()["auto_control_token"]
+        self.update({"selected_race_id": 7, "auto_transition": True, "auto_mutation_id": 10}, auto_token=auto_token)
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_race_id": 8, "auto_transition": True, "auto_mutation_id": 10}, auto_token=auto_token)
+        self.assertEqual(error.exception.status_code, 409)
+
+    def test_takeover_invalidates_previous_auto_token_and_new_token_works(self):
+        first = self.take_response(client_id="viewer-a")
+        second = self.take_response(client_id="viewer-b")
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_race_id": 7, "auto_transition": True, "auto_mutation_id": 1}, auto_token=first["auto_control_token"])
+        self.assertEqual(error.exception.status_code, 403)
+        self.update({"selected_race_id": 8, "auto_transition": True, "auto_mutation_id": 1}, auto_token=second["auto_control_token"])
+        self.assertEqual(state._state_for("Northern")["selected_race_id"], 8)
+
+    def test_auto_token_is_absent_from_viewer_state_response(self):
+        response = self.take_response()
+        with patch.object(state, "_region", return_value="Northern"):
+            viewer_state = state.get_viewer_state()
+        self.assertNotIn("auto_control_token", viewer_state)
+        self.assertNotIn(response["auto_control_token"], repr(viewer_state))
+
+    def test_follower_cannot_acquire_or_derive_auto_token(self):
+        response = self.take_response()
+        with patch.object(state, "_region", return_value="Northern"):
+            follower_state = state.get_viewer_state()
+        self.assertNotIn("auto_control_token", follower_state)
+        self.assertNotIn(response["auto_control_token"], repr(follower_state))
+
+    def test_runtime_reset_invalidates_auto_token(self):
+        auto_token = self.take_response()["auto_control_token"]
+        state._states.clear()
+        with self.assertRaises(HTTPException) as error:
+            self.update({"selected_race_id": 7, "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
         self.assertEqual(error.exception.status_code, 403)
 
     def test_selection_context_is_refreshed_privately(self):

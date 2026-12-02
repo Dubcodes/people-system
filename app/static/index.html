@@ -462,6 +462,7 @@
     let needsAuthoritativeReconcile = false;
     let directorState = { active: false, is_director: false };
     let directorControlToken = sessionStorage.getItem("peopleSystemDirectorControlToken") || "";
+    let autoControlToken = sessionStorage.getItem("peopleSystemAutoControlToken") || "";
     let directorMutationId = 0;
     let autoMutationId = Date.now();
     let directorClientId = sessionStorage.getItem("peopleSystemDirectorClientId") || window.crypto?.randomUUID?.() || `viewer-${Date.now()}-${Math.random()}`;
@@ -470,6 +471,10 @@
 
     function directorHeaders(extra = {}) {
       return directorControlToken ? { ...extra, "X-Director-Control": directorControlToken } : extra;
+    }
+
+    function autoHeaders(extra = {}) {
+      return autoControlToken ? { ...extra, "X-Auto-Control": autoControlToken } : extra;
     }
 
     function updateDirectorPresentation(state = directorState) {
@@ -491,13 +496,15 @@
         method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ pin, client_id: directorClientId }),
       });
       const result = await response.json().catch(() => ({}));
-      if (!response.ok || !result.director_control_token) {
+      if (!response.ok || !result.director_control_token || !result.auto_control_token) {
         alert(result.detail || "Director Control was not granted.");
         return;
       }
       directorControlToken = result.director_control_token;
+      autoControlToken = result.auto_control_token;
       directorMutationId = 0;
       sessionStorage.setItem("peopleSystemDirectorControlToken", directorControlToken);
+      sessionStorage.setItem("peopleSystemAutoControlToken", autoControlToken);
       updateDirectorPresentation(result.state?.director);
       await reconnectNow();
     }
@@ -1370,11 +1377,12 @@
 
     async function syncViewerState(extra = {}, { autoTransition = false } = {}) {
       if (!autoTransition && !directorState.is_director) return false;
+      if (autoTransition && !autoControlToken) return false;
       const mutationId = autoTransition ? ++autoMutationId : ++directorMutationId;
       try {
         const response = await fetchWithTimeout("/api/viewer-state", {
           method: "POST",
-          headers: autoTransition ? { "Content-Type": "application/json" } : directorHeaders({ "Content-Type": "application/json" }),
+          headers: autoTransition ? autoHeaders({ "Content-Type": "application/json" }) : directorHeaders({ "Content-Type": "application/json" }),
           body: JSON.stringify({
             selected_track: selectedTrack,
             selected_race_id: selectedRaceId,

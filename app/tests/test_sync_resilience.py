@@ -46,12 +46,14 @@ class SyncResilienceSourceTest(unittest.TestCase):
         self.assertIn("renderQuickLookLoading(personId)", self.viewer)
         self.assertIn("renderQuickLookFailure(personId)", self.viewer)
 
-    def test_auto_transition_is_separate_from_interactive_director_control(self):
+    def test_auto_transition_uses_its_own_control_capability(self):
         auto = self.viewer[self.viewer.index("async function maybeAutoSelectRace"):self.viewer.index("async function loadPersonDetail")]
         self.assertNotIn("directorState.is_director", auto)
         self.assertIn("auto_transition: true", self.viewer)
         self.assertIn("auto_mutation_id", self.viewer)
-        self.assertIn("Automatic race transitions cannot change the primary selection.", self.state_router)
+        self.assertIn("X-Auto-Control", self.viewer)
+        self.assertIn("Valid Auto Control is required for automatic race transitions.", self.state_router)
+        self.assertIn("auto_control_token", self.state_router)
 
     def test_state_router_exposes_per_region_revision_and_response_time(self):
         self.assertIn("_state_revisions: dict[str, int] = {}", self.state_router)
