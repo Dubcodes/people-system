@@ -1,9 +1,9 @@
 import json
 import os
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
-from sqlalchemy import text
+from sqlalchemy import Date, DateTime, text
 from sqlalchemy.orm import Session
 
 from database import engine
@@ -14,6 +14,7 @@ from models import (
     Horse,
     HorsePerson,
     Image,
+    FramePullImport,
     LoveracingImportRun,
     ManualAttendee,
     PendingImage,
@@ -55,6 +56,7 @@ BACKUP_TABLES = [
     Horse,
     Alias,
     Image,
+    FramePullImport,
     PendingImage,
     PersonRole,
     PersonStable,
@@ -83,8 +85,31 @@ def _serialise_row(model, row) -> dict:
 
 
 def _filter_known_columns(model, rows: list[dict]) -> list[dict]:
-    known_columns = {column.name for column in model.__table__.columns}
-    return [{key: value for key, value in row.items() if key in known_columns} for row in rows]
+    known_columns = {column.name: column for column in model.__table__.columns}
+    cleaned_rows = []
+    for row in rows:
+        cleaned = {}
+        for key, value in row.items():
+            column = known_columns.get(key)
+            if column is None:
+                continue
+            if isinstance(value, str) and isinstance(column.type, DateTime):
+                value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            elif isinstance(value, str) and isinstance(column.type, Date):
+                value = date.fromisoformat(value)
+            cleaned[key] = value
+        cleaned_rows.append(cleaned)
+    return cleaned_rows
+
+
+def _clear_restore_tables(connection) -> None:
+    """Use PostgreSQL's efficient truncate in production and portable deletes in tests."""
+    if connection.dialect.name == "postgresql":
+        table_names = ", ".join(model.__table__.name for model in reversed(RESTORE_TABLES))
+        connection.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
+        return
+    for model in reversed(RESTORE_TABLES):
+        connection.execute(model.__table__.delete())
 
 
 def _seed_default_racecourses(connection) -> None:
@@ -241,8 +266,7 @@ def restore_backup_snapshot(filename: str) -> dict:
     table_rows = {**tables, "people": people_rows_without_preferred}
 
     with engine.begin() as connection:
-        table_names = ", ".join(model.__table__.name for model in reversed(RESTORE_TABLES))
-        connection.execute(text(f"TRUNCATE TABLE {table_names} RESTART IDENTITY CASCADE"))
+        _clear_restore_tables(connection)
 
         for model in RESTORE_TABLES:
             rows = table_rows.get(model.__table__.name, [])

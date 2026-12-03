@@ -9,6 +9,7 @@ services:
       PEOPLE_INSTANCE_ID: northern
       PEOPLE_INSTANCE_NAME: Northern
       PEOPLE_DEFAULT_REGION: Northern
+      DATABASE_URL: "postgresql+psycopg2://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}@db:5432/${POSTGRES_DB:-people}"
     volumes:
       - /home/mainuser/people-system/app:/app
     command: sh -c "pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000"
@@ -26,6 +27,7 @@ services:
       PEOPLE_INSTANCE_ID: central
       PEOPLE_INSTANCE_NAME: Central
       PEOPLE_DEFAULT_REGION: Central
+      DATABASE_URL: "postgresql+psycopg2://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}@db:5432/${POSTGRES_DB:-people}"
     volumes:
       - /home/mainuser/people-system/app:/app
     command: sh -c "pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000"
@@ -43,6 +45,7 @@ services:
       PEOPLE_INSTANCE_ID: christchurch
       PEOPLE_INSTANCE_NAME: Christchurch
       PEOPLE_DEFAULT_REGION: Christchurch
+      DATABASE_URL: "postgresql+psycopg2://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}@db:5432/${POSTGRES_DB:-people}"
     volumes:
       - /home/mainuser/people-system/app:/app
     command: sh -c "pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000"
@@ -60,6 +63,7 @@ services:
       PEOPLE_INSTANCE_ID: dunedin
       PEOPLE_INSTANCE_NAME: Dunedin
       PEOPLE_DEFAULT_REGION: Dunedin
+      DATABASE_URL: "postgresql+psycopg2://${POSTGRES_USER:-app}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in the deployment environment}@db:5432/${POSTGRES_DB:-people}"
     volumes:
       - /home/mainuser/people-system/app:/app
     command: sh -c "pip install -r requirements.txt && uvicorn main:app --host 0.0.0.0 --port 8000"

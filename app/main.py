@@ -278,11 +278,6 @@ def race_management_page():
     return FileResponse(STATIC_DIR / "race_management.html")
 
 
-@app.get("/api/debug/routes")
-def debug_routes():
-    return {"routes": sorted(route.path for route in app.routes)}
-
-
 app.include_router(people.router)
 app.include_router(ingest.router)
 app.include_router(frame_pull.router)

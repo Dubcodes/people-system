@@ -1,7 +1,7 @@
-fastapi
-uvicorn
-sqlalchemy
-psycopg2-binary
-pydantic
-python-multipart
-pillow
+fastapi==0.165.0
+uvicorn==0.55.0
+sqlalchemy==2.1.9
+psycopg2-binary==2.9.13
+pydantic==2.14.4
+python-multipart==0.0.34
+pillow==13.0.0

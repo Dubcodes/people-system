@@ -15,15 +15,15 @@ class VersionMetadataTest(unittest.TestCase):
     def test_canonical_development_release_metadata_is_present(self):
         self.assertTrue(self.version_path.is_file())
         metadata = json.loads(self.version_path.read_text(encoding="utf-8"))
-        self.assertEqual(metadata["version"], "0.10.0-rc1")
+        self.assertEqual(metadata["version"], "0.10.0-rc2")
         self.assertEqual(metadata["status"], "Release Candidate")
         self.assertEqual(metadata["stable_base"], "0.9.0")
-        self.assertEqual(metadata["date"], "2026-08-27")
+        self.assertEqual(metadata["date"], "2026-12-03")
 
     def test_settings_reads_metadata_without_hard_coding_the_release(self):
         self.assertIn('id="application-version"', self.settings)
         self.assertIn('fetch("/static/version.json"', self.settings)
-        self.assertNotIn("0.10.0-rc1", self.settings)
+        self.assertNotIn("0.10.0-rc2", self.settings)
         self.assertNotIn("Release Candidate", self.settings)
 
     def test_version_fetch_is_fresh_and_failure_is_informational(self):

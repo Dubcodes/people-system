@@ -23,6 +23,8 @@ app/help/
 *.db-*
 *.log
 *.zip
+# Narrowly ignore crash/core output created inside the application bind mount.
+app/core
 
 # Generated exports and local tooling
 people_without_photos_*.csv
