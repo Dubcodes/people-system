@@ -286,8 +286,8 @@
       .layout { grid-template-columns: 1fr; }
       .side-panel { position: static; max-height: none; }
     }
-    /* Touch tablets retain the proven desktop relationship between Viewer and Quick Look. */
-    @media (min-width: 700px) and (max-width: 1050px) and (hover: none) and (pointer: coarse) {
+    /* Usable viewport dimensions, rather than unreliable input reporting, identify tablet layouts. */
+    @media (min-width: 700px) and (max-width: 1050px) and (min-height: 500px) {
       .layout { grid-template-columns: minmax(0, 1fr) minmax(220px, 240px); }
       .layout.large-side { grid-template-columns: minmax(0, 1fr) minmax(230px, 280px); }
       .side-panel { position: sticky; top: 14px; max-height: calc(100vh - 28px); }

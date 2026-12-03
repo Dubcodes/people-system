@@ -1,4 +1,5 @@
 import os
+import re
 import sys
 import unittest
 from datetime import date, datetime
@@ -94,12 +95,36 @@ class ConnectionsPageSourceTest(unittest.TestCase):
         self.assertNotIn("@router.put", router)
         self.assertNotIn("@router.delete", router)
 
-    def test_viewer_keeps_a_touch_tablet_only_two_column_override_and_plain_time(self):
+    def test_viewer_uses_viewport_sized_tablet_override_and_plain_time(self):
         viewer = (Path(__file__).resolve().parents[1] / "static" / "index.html").read_text(encoding="utf-8")
-        self.assertIn("@media (max-width: 1050px)", viewer)
-        self.assertIn("(hover: none) and (pointer: coarse)", viewer)
-        self.assertIn("grid-template-columns: minmax(0, 1fr) minmax(220px, 240px)", viewer)
-        self.assertIn(".side-panel { position: sticky", viewer)
+        desktop = viewer.index(".layout {\n      display: grid;")
+        stacked = viewer.index("@media (max-width: 1050px)")
+        tablet = viewer.index("@media (min-width: 700px) and (max-width: 1050px) and (min-height: 500px)")
+        phone = viewer.index("@media (max-width: 600px)")
+        tablet_block = viewer[tablet:phone]
+
+        # Ordering makes the tablet override win over the generic <=1050px stack.
+        self.assertLess(desktop, stacked)
+        self.assertLess(stacked, tablet)
+        self.assertLess(tablet, phone)
+        self.assertNotRegex(tablet_block, r"\b(?:hover|pointer)\s*:")
+        self.assertRegex(tablet_block, r"\.layout\s*\{\s*grid-template-columns: minmax\(0, 1fr\) minmax\(220px, 240px\);")
+        self.assertRegex(tablet_block, r"\.layout\.large-side\s*\{\s*grid-template-columns: minmax\(0, 1fr\) minmax\(230px, 280px\);")
+        self.assertRegex(tablet_block, r"\.side-panel\s*\{\s*position: sticky;")
+
+        def tablet_two_column(width, height):
+            return 700 <= width <= 1050 and height >= 500
+
+        for viewport in ((800, 1280), (900, 600), (1024, 768)):
+            self.assertTrue(tablet_two_column(*viewport), viewport)
+        for viewport in ((390, 844), (412, 915), (844, 390)):
+            self.assertFalse(tablet_two_column(*viewport), viewport)
+
+        # Desktop rules stay outside the tablet media query; no-side remains more specific.
+        desktop_css = viewer[desktop:stacked]
+        self.assertIn("grid-template-columns: minmax(0, 1fr) 250px", desktop_css)
+        self.assertIn("var(--quick-look-large-width, 400px)", desktop_css)
+        self.assertIn(".layout.no-side .side-panel { display: none; }", desktop_css)
         self.assertIn('raceTimeTooltip.textContent = rawTime || "Time unavailable"', viewer)
         self.assertNotIn("Scheduled ${rawTime}", viewer)
 
