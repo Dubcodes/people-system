@@ -4,6 +4,7 @@ import sys
 import unittest
 from datetime import date, datetime
 from pathlib import Path
+from unittest.mock import patch
 
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -121,8 +122,47 @@ class ConnectionsServiceTest(unittest.TestCase):
         set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", end=True)
         events = self.db.query(AuditEvent).filter(AuditEvent.action.like("connections_%")).all()
         self.assertGreaterEqual(len(events), 3)
-        ended = self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id).first()
+        ended = self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id, role="Trainer").first()
         self.assertIsNotNone(ended.end_date)
+
+    def test_multi_role_updates_and_endings_target_only_matching_role(self):
+        start = date(2026, 1, 2)
+        with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=start)
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Stable Representative")
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "trainer")
+            links = self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id).all()
+            trainer = next(link for link in links if link.role == "Trainer")
+            representative = next(link for link in links if link.role == "Stable Representative")
+            self.assertEqual(trainer.start_date, start)
+            self.assertIsNone(representative.end_date)
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Stable Representative", end=True)
+            self.assertEqual(representative.end_date, date(2026, 12, 12))
+            self.assertIsNone(trainer.end_date)
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2026, 2, 3))
+            self.assertEqual(trainer.start_date, date(2026, 2, 3))
+
+    def test_future_and_past_relationships_are_not_current(self):
+        with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):
+            self.db.add(PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2027, 1, 1)))
+            self.db.commit()
+            detail = explore_connections(self.db, "person", self.trainer.id)
+            self.assertEqual(detail["stables"], [])
+
+    def test_latest_trainer_cohort_excludes_historical_conflict(self):
+        old = self.db.query(Race).one()
+        old_entry = self.db.query(RaceEntry).one()
+        old_entry.trainer_id = self.trainer.id
+        newer = Race(track="Te Rapa", race_number=5, date=date(2026, 12, 10))
+        co = Person(name="New co-trainer")
+        current = Person(name="New trainer")
+        self.db.add_all([newer, co, current])
+        self.db.flush()
+        self.db.add_all([PersonStable(person_id=current.id, stable_id=self.stable.id), PersonStable(person_id=co.id, stable_id=self.stable.id), RaceEntry(race_id=newer.id, horse_id=self.horse.id, trainer_id=current.id, additional_trainer_ids=str(co.id))])
+        self.db.commit()
+        detail = explore_connections(self.db, "horse", self.horse.id)
+        self.assertEqual({item["name"] for item in detail["observed_trainers"] if item["latest_cohort"]}, {"New trainer", "New co-trainer"})
+        self.assertEqual(detail["stable_suggestion"]["stable"]["id"], self.stable.id)
 
 
 class ConnectionsPageSourceTest(unittest.TestCase):

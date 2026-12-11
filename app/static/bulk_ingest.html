@@ -381,8 +381,8 @@
               <input data-index="${index}" data-field="stable" value="${escapeHtml(item.stable)}" list="stables-list" placeholder="Stable" ${item.saved ? 'disabled' : ''}>
               <input data-index="${index}" data-field="location_taken" value="${escapeHtml(item.location_taken)}" list="locations-list" placeholder="Location taken" ${item.saved ? 'disabled' : ''}>
               <select data-index="${index}" data-field="source_region" ${item.saved ? 'disabled' : ''}>${(suggestions.regions || ['Northern']).map(region => `<option value="${escapeHtml(region)}" ${region === item.source_region ? 'selected' : ''}>${escapeHtml(region)}</option>`).join('')}</select>
-              <input data-index="${index}" data-field="aliases" value="${escapeHtml(item.aliases)}" list="aliases-list" placeholder="Aliases">
-              <textarea data-index="${index}" data-field="notes" rows="2" placeholder="Notes">${escapeHtml(item.notes)}</textarea>
+              <input data-index="${index}" data-field="aliases" value="${escapeHtml(item.aliases)}" list="aliases-list" placeholder="Aliases" ${item.saved ? 'disabled' : ''}>
+              <textarea data-index="${index}" data-field="notes" rows="2" placeholder="Notes" ${item.saved ? 'disabled' : ''}>${escapeHtml(item.notes)}</textarea>
             </div>
           </div>
         </article>

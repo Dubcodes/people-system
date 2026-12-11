@@ -10,6 +10,7 @@ from sqlalchemy.orm import Session
 
 from models import Alias, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
 from services.audit_service import record_audit_event
+from services.time_service import local_today
 
 
 KNOWN_HORSE_RELATIONSHIPS = {
@@ -31,7 +32,8 @@ def _horse_payload(horse: Horse) -> dict[str, Any]:
 
 
 def _active(items):
-    return [item for item in items if item.end_date is None]
+    today = local_today()
+    return [item for item in items if (item.start_date is None or item.start_date <= today) and (item.end_date is None or item.end_date >= today)]
 
 
 def _frame_pull_status(item: FramePullImport) -> str:
@@ -86,6 +88,7 @@ def _entry_trainer_ids(entry: RaceEntry) -> set[int]:
 
 def observed_trainers(db: Session, horse_id: int) -> list[dict[str, Any]]:
     entries = db.query(RaceEntry).filter(RaceEntry.horse_id == horse_id).all()
+    latest_race_date = max((entry.race.date for entry in entries if entry.race and entry.race.date), default=None)
     grouped: dict[int, list[RaceEntry]] = {}
     for entry in entries:
         for person_id in _entry_trainer_ids(entry):
@@ -97,8 +100,9 @@ def observed_trainers(db: Session, horse_id: int) -> list[dict[str, Any]]:
             continue
         dated = [row.race.date for row in rows if row.race and row.race.date]
         tracks = sorted({row.race.track for row in rows if row.race and row.race.track})
-        output.append({**_person_payload(person), "appearances": len(rows), "latest_date": max(dated).isoformat() if dated else None, "tracks": tracks[:6]})
-    return sorted(output, key=lambda item: (-item["appearances"], item["name"].casefold()))
+        observed_date = max(dated) if dated else None
+        output.append({**_person_payload(person), "appearances": len(rows), "latest_date": observed_date.isoformat() if observed_date else None, "latest_cohort": bool(latest_race_date and observed_date == latest_race_date), "tracks": tracks[:6]})
+    return sorted(output, key=lambda item: (not item["latest_cohort"], -item["appearances"], item["name"].casefold()))
 
 
 def _current_stable_ids(person: Person) -> set[int]:
@@ -106,7 +110,7 @@ def _current_stable_ids(person: Person) -> set[int]:
 
 
 def horse_stable_suggestion(db: Session, horse: Horse) -> dict[str, Any] | None:
-    trainers = observed_trainers(db, horse.id)
+    trainers = [item for item in observed_trainers(db, horse.id) if item["latest_cohort"]]
     stable_ids = set()
     for trainer in trainers:
         person = db.get(Person, trainer["id"])
@@ -156,14 +160,14 @@ def set_person_stable(db: Session, person_id: int, stable_id: int | None, *, end
     before = {"stable_ids": [item.stable_id for item in current]}
     if end_current:
         for item in current:
-            item.end_date = date.today()
+            item.end_date = local_today()
     else:
         stable = db.get(Stable, stable_id or 0)
         if not stable:
             raise ValueError("Stable not found.")
         for item in current:
             if item.stable_id != stable.id:
-                item.end_date = date.today()
+                item.end_date = local_today()
         if not any(item.stable_id == stable.id and item.end_date is None for item in current):
             db.add(PersonStable(person_id=person.id, stable_id=stable.id))
     db.flush()
@@ -193,18 +197,27 @@ def set_horse_associate(
     horse, person = db.get(Horse, horse_id), db.get(Person, person_id)
     if not horse or not person or person.deleted_at or not role.strip():
         raise ValueError("Horse, active person, and role are required.")
-    links = [link for link in horse.people if link.person_id == person_id and link.end_date is None]
-    before = {"active_links": [{"id": link.id, "role": link.role} for link in links]}
+    normalized_role = " ".join(role.casefold().split())
+    links = [link for link in horse.people if link.person_id == person_id and " ".join(link.role.casefold().split()) == normalized_role and _active([link])]
+    before = {"links": [{"id": link.id, "role": link.role, "start_date": link.start_date, "end_date": link.end_date} for link in links]}
+    created = None
     if end or end_date:
+        if not links:
+            raise ValueError("Current relationship with that role was not found.")
         for link in links:
-            link.end_date = end_date or date.today()
+            link.end_date = end_date or local_today()
     elif links:
-        links[0].role = role.strip()
-        links[0].start_date = start_date
+        if start_date is not None:
+            links[0].start_date = start_date
     else:
-        db.add(HorsePerson(horse_id=horse.id, person_id=person.id, role=role.strip(), start_date=start_date))
+        created = HorsePerson(horse_id=horse.id, person_id=person.id, role=role.strip(), start_date=start_date)
+        db.add(created)
     db.flush()
-    record_audit_event(db, "connections_set_horse_associate", "horse", horse.id, before=before, after={"person_id": person_id, "role": role, "start_date": start_date, "end_date": end_date or (date.today() if end else None), "ended": end}, actor="edit")
+    targeted = [link for link in horse.people if link.person_id == person_id and " ".join(link.role.casefold().split()) == normalized_role]
+    if created is not None and created not in targeted:
+        targeted.append(created)
+    after = {"links": [{"id": link.id, "role": link.role, "start_date": link.start_date, "end_date": link.end_date} for link in targeted], "person_id": person_id, "target_role": role.strip(), "ended": bool(end or end_date)}
+    record_audit_event(db, "connections_set_horse_associate", "horse", horse.id, before=before, after=after, actor="edit")
     db.commit()
     return {"status": "ok"}
 
@@ -215,9 +228,10 @@ def connections_summary(db: Session) -> dict[str, Any]:
     stables = db.query(Stable).all()
     horses = db.query(Horse).all()
     imports = db.query(FramePullImport).all()
-    current_stable_people = {item.person_id for item in db.query(PersonStable).filter(PersonStable.end_date.is_(None)).all()}
-    current_stable_ids = {item.stable_id for item in db.query(PersonStable).filter(PersonStable.end_date.is_(None)).all()}
-    active_horse_links = db.query(HorsePerson).filter(HorsePerson.end_date.is_(None)).all()
+    current_stables = _active(db.query(PersonStable).all())
+    current_stable_people = {item.person_id for item in current_stables}
+    current_stable_ids = {item.stable_id for item in current_stables}
+    active_horse_links = _active(db.query(HorsePerson).all())
     active_images = db.query(Image).filter(Image.deleted_at.is_(None)).all()
     aliases = db.query(Alias).all()
 
@@ -234,12 +248,13 @@ def connections_summary(db: Session) -> dict[str, Any]:
     for horse in horses:
         confirmed_trainers = {link.person_id for link in _active(horse.people) if "trainer" in link.role.casefold()}
         observed = observed_trainers(db, horse.id)
-        observed_ids = {trainer["id"] for trainer in observed}
-        for trainer in observed:
+        latest = [trainer for trainer in observed if trainer["latest_cohort"]]
+        observed_ids = {trainer["id"] for trainer in latest}
+        for trainer in latest:
             if trainer["id"] not in confirmed_trainers:
                 observed_without_confirmed.append({"id": horse.id, "name": f"{horse.name} → {trainer['name']}", "appearances": trainer["appearances"], "latest_date": trainer["latest_date"], "record_url": "/connections"})
         if confirmed_trainers and observed_ids and not confirmed_trainers.intersection(observed_ids):
-            trainer_conflicts.append({"id": horse.id, "name": horse.name, "confirmed": ", ".join(link.person.name for link in _active(horse.people) if link.person_id in confirmed_trainers and link.person), "observed": ", ".join(item["name"] for item in observed), "latest_date": max((item["latest_date"] or "" for item in observed), default=None), "record_url": "/connections"})
+            trainer_conflicts.append({"id": horse.id, "name": horse.name, "confirmed": ", ".join(link.person.name for link in _active(horse.people) if link.person_id in confirmed_trainers and link.person), "observed": ", ".join(item["name"] for item in latest), "latest_date": max((item["latest_date"] or "" for item in latest), default=None), "record_url": "/connections"})
         suggested = horse_stable_suggestion(db, horse)
         if horse.stable_id and suggested and suggested["stable"]["id"] != horse.stable_id:
             horse_stable_conflicts.append({"id": horse.id, "name": horse.name, "stable": horse.stable.name if horse.stable else None, "suggested_stable": suggested["stable"]["name"], "record_url": "/connections"})

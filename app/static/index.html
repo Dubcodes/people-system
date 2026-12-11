@@ -809,7 +809,7 @@
       const review = needsNameReview(person) ? `<span class="chip review-chip">Review name</span>` : "";
       const selectedClass = person.id === selectedPersonId ? " selected-person" : "";
       const operatorClass = person.id === operatorHighlightPersonId ? " operator-highlight" : "";
-      const followerClass = person.id === (followerSelectedPersonId || viewerHighlightPersonId) ? " follower-selected" : "";
+      const followerClass = person.id === viewerHighlightPersonId ? " follower-selected" : "";
       return `
         <article class="card${selectedClass}${operatorClass}${followerClass}" data-person-id="${person.id}">
           ${image}
@@ -841,7 +841,7 @@
         const personId = Number(card.dataset.personId);
         card.classList.toggle("selected-person", personId === selectedPersonId);
         card.classList.toggle("operator-highlight", personId === operatorHighlightPersonId);
-        card.classList.toggle("follower-selected", personId === (followerSelectedPersonId || viewerHighlightPersonId));
+        card.classList.toggle("follower-selected", personId === viewerHighlightPersonId);
       });
     }
 
