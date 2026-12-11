@@ -32,7 +32,7 @@ class DirectorSelectionStateTest(unittest.TestCase):
         return self.take_response(region, client_id)["director_control_token"]
 
     def update(self, payload, token=None, auto_token=None, region="Northern"):
-        if not payload.get("auto_transition"):
+        if not payload.get("auto_transition") and "viewer_highlight_person_id" not in payload and "clear_viewer_highlight" not in payload:
             self.mutation_id += 1
             payload.setdefault("mutation_id", self.mutation_id)
         with patch.object(state, "_region", return_value=region):
@@ -169,6 +169,40 @@ class DirectorSelectionStateTest(unittest.TestCase):
             self.update({"selected_race_id": 7, "auto_transition": True, "auto_mutation_id": 1}, auto_token=auto_token)
         self.assertEqual(error.exception.status_code, 403)
 
+    def test_shared_viewer_blue_highlight_is_regional_latest_wins_and_expires(self):
+        self.update({"viewer_highlight_person_id": 10})
+        self.assertEqual(state._state_for("Northern")["viewer_highlight_person_id"], 10)
+        self.update({"viewer_highlight_person_id": 11})
+        self.assertEqual(state._state_for("Northern")["viewer_highlight_person_id"], 11)
+        self.update({"viewer_highlight_person_id": 20}, region="Central")
+        self.assertEqual(state._state_for("Central")["viewer_highlight_person_id"], 20)
+        self.assertEqual(state._state_for("Northern")["viewer_highlight_person_id"], 11)
+        state._state_for("Northern")["viewer_highlight_expires_at"] = datetime.now(timezone.utc) - timedelta(seconds=1)
+        with patch.object(state, "_region", return_value="Northern"):
+            self.assertIsNone(state.get_viewer_state()["viewer_highlight_person_id"])
+
+    def test_viewer_blue_highlight_cannot_change_authoritative_state(self):
+        forbidden = {
+            "selected_person_id": 99, "selected_track": "Te Rapa", "selected_race_id": 6,
+            "pre_mode": False, "race_date": "2026-12-11", "auto_transition": True,
+            "selected_entity_type": "horse", "selected_horse_id": 3,
+        }
+        for field, value in forbidden.items():
+            with self.assertRaises(HTTPException) as error:
+                self.update({"viewer_highlight_person_id": 10, field: value})
+            self.assertEqual(error.exception.status_code, 403, field)
+
+    def test_viewer_blue_is_independent_of_primary_and_orange_state(self):
+        token = self.take()
+        self.update({"selected_person_id": 3}, token)
+        self.update({"operator_highlight_person_id": 7})
+        response = self.update({"viewer_highlight_person_id": 10})
+        current = state._state_for("Northern")
+        self.assertEqual(current["selected_person_id"], 3)
+        self.assertEqual(current["operator_highlight_person_id"], 7)
+        self.assertEqual(current["viewer_highlight_person_id"], 10)
+        self.assertEqual(response["viewer_highlight_person_id"], 10)
+
     def test_selection_context_is_refreshed_privately(self):
         self.context_refresh.stop()
         context = {"horse": {"id": 88}, "race": {"id": 5}}
@@ -214,6 +248,10 @@ class ViewerDirectorSourceTest(unittest.TestCase):
         self.assertIn("FOLLOWING", source)
         self.assertIn("follower-selected", source)
         self.assertIn("operator-highlight", source)
+        self.assertIn("viewerHighlightPersonId", source)
+        self.assertIn("publishViewerHighlight", source)
+        self.assertIn(".card.operator-highlight.follower-selected { outline-color: #f08c00; }", source)
+        self.assertIn(".card.selected-person.operator-highlight, .card.selected-person.follower-selected { outline-color: #2f9e44; }", source)
         self.assertIn("race-time-tooltip", source)
         self.assertIn("Time unavailable", source)
         self.assertIn("pointerenter", source)

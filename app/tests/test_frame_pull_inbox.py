@@ -122,12 +122,14 @@ class FramePullInboxTests(unittest.TestCase):
             paths = ("/api/frame-pull/status", "/api/frame-pull/inbox", "/api/frame-pull/groups/7", "/api/frame-pull/groups/7/portrait", "/api/frame-pull/interviews/9/portrait")
             for path in paths:
                 self.assertEqual(self.client.get(path).status_code, 401)
-            for path in paths:
-                self.assertEqual(self.client.get(path, headers={"X-Admin-Pin": "4321"}).status_code, 200)
+            for pin in ("4321", "54321"):
+                for path in paths:
+                    self.assertEqual(self.client.get(path, headers={"X-Admin-Pin": pin}).status_code, 200)
 
     def test_browser_requests_use_edit_header_and_keep_token_server_side(self):
         page = (Path(__file__).resolve().parents[1] / "static" / "frame_pull.html").read_text(encoding="utf-8")
         self.assertIn("window.adminHeaders", page)
+        self.assertIn("peopleEditAuthReady", page)
         self.assertIn("data-portrait-url", page)
         self.assertIn("loadPortraits", page)
         self.assertNotIn("FRAME_PULL_API_TOKEN", page)

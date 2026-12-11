@@ -12,8 +12,8 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from database import Base
-from models import Alias, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
-from services.connections_service import connections_summary, explore_connections, search_connections
+from models import Alias, AuditEvent, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
+from services.connections_service import connections_summary, explore_connections, horse_stable_suggestion, person_stable_suggestion, search_connections, set_horse_associate, set_horse_stable, set_person_stable
 
 
 class ConnectionsServiceTest(unittest.TestCase):
@@ -80,19 +80,69 @@ class ConnectionsServiceTest(unittest.TestCase):
         self.assertEqual(horse["race_entries"][0]["track"], "Te Rapa")
         self.assertIsNone(explore_connections(self.db, "unknown", 1))
 
+    def test_observed_evidence_suggestions_conflicts_and_writes_are_conservative_and_audited(self):
+        # Imported race evidence remains observed evidence until the operator confirms it.
+        race = self.db.query(Race).one()
+        self.db.add_all([
+            RaceEntry(race_id=race.id, horse_id=self.horse.id, trainer_id=self.trainer.id, horse_number=4),
+            RaceEntry(race_id=race.id, horse_id=self.horse.id, additional_trainer_ids=str(self.trainer.id), horse_number=4),
+        ])
+        self.db.add(PersonStable(person_id=self.trainer.id, stable_id=self.stable.id))
+        self.db.commit()
+        detail = explore_connections(self.db, "horse", self.horse.id)
+        self.assertEqual(detail["observed_trainers"][0]["name"], "Stephen Marsh")
+        self.assertEqual(detail["observed_trainers"][0]["appearances"], 2)
+        self.assertEqual(detail["stable_suggestion"]["stable"]["name"], "Marsh Racing")
+        self.assertNotIn("Trainer", [link["role"] for link in detail["people"] if link["id"] == self.trainer.id])
+
+        other_stable = Stable(name="Conflicting Racing")
+        other_trainer = Person(name="Conflicting Trainer")
+        self.db.add_all([other_stable, other_trainer])
+        self.db.flush()
+        self.db.add_all([
+            PersonStable(person_id=other_trainer.id, stable_id=other_stable.id),
+            RaceEntry(race_id=race.id, horse_id=self.horse.id, trainer_id=other_trainer.id, horse_number=4),
+        ])
+        self.db.commit()
+        self.assertIsNone(horse_stable_suggestion(self.db, self.horse))
+
+        second_horse = Horse(name="Second Runner", stable_id=self.stable.id)
+        self.db.add(second_horse)
+        self.db.flush()
+        self.db.add_all([
+            HorsePerson(person_id=self.trainer.id, horse_id=self.horse.id, role="Trainer"),
+            HorsePerson(person_id=self.trainer.id, horse_id=second_horse.id, role="Trainer"),
+        ])
+        self.db.commit()
+        self.assertEqual(person_stable_suggestion(self.trainer)["stable"]["id"], self.stable.id)
+
+        set_horse_stable(self.db, self.horse.id, None)
+        set_person_stable(self.db, self.trainer.id, self.stable.id)
+        set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", end=True)
+        events = self.db.query(AuditEvent).filter(AuditEvent.action.like("connections_%")).all()
+        self.assertGreaterEqual(len(events), 3)
+        ended = self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id).first()
+        self.assertIsNotNone(ended.end_date)
+
 
 class ConnectionsPageSourceTest(unittest.TestCase):
-    def test_page_is_read_only_and_uses_existing_record_links(self):
+    def test_page_uses_edit_gated_evidence_and_audited_corrections(self):
         root = Path(__file__).resolve().parents[1]
         page = (root / "static" / "connections.html").read_text(encoding="utf-8")
         router = (root / "routers" / "connections.py").read_text(encoding="utf-8")
-        self.assertIn("Read-only intelligence", page)
+        self.assertIn("Evidence-led correction workbench", page)
         self.assertIn("/api/connections/search", page)
         self.assertIn("Open record", page)
         self.assertIn('"record_url": f"/records?person={item.id}"', (root / "services" / "connections_service.py").read_text(encoding="utf-8"))
-        self.assertNotIn("method=\"POST\"", page)
-        self.assertNotIn("@router.post", router)
-        self.assertNotIn("@router.put", router)
+        self.assertIn("Observed from race entries", page)
+        self.assertIn("Confirm suggested stable", page)
+        self.assertIn("Set current stable", page)
+        self.assertIn("Add or update associate", page)
+        self.assertIn("postRequest", page)
+        self.assertIn("peopleEditAuthReady", page)
+        self.assertIn("@router.post", router)
+        self.assertIn("start_date", router)
+        self.assertIn("require_edit_pin", router)
         self.assertNotIn("@router.delete", router)
 
     def test_viewer_uses_viewport_sized_tablet_override_and_plain_time(self):

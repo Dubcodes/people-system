@@ -126,6 +126,7 @@ class IngestResponse(BaseModel):
     person_id: int
     image_id: int
     image_url: str
+    person_name: Optional[str] = None
     source_region: Optional[str] = None
     message: Optional[str] = None
 

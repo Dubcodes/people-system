@@ -36,7 +36,7 @@ class SyncResilienceSourceTest(unittest.TestCase):
         self.assertIn("needsAuthoritativeReconcile = true", self.viewer)
         self.assertIn("currentMutation", self.viewer)
         self.assertIn("controller: statePollController", self.viewer)
-        self.assertIn("applyOperatorHighlight(state)", self.viewer)
+        self.assertIn("applySharedHighlights(state)", self.viewer)
 
     def test_viewer_keeps_selection_priority_and_follower_timeout(self):
         self.assertIn(".card.selected-person.follower-selected", self.viewer)

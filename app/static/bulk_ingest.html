@@ -326,7 +326,8 @@
       return [
         'item',
         item.include && !item.saved ? 'included' : '',
-        item.saved ? 'saved' : '',
+        item.saved && !item.duplicate ? 'saved' : '',
+        item.duplicate ? 'duplicate' : '',
       ].filter(Boolean).join(' ');
     }
 
@@ -339,9 +340,9 @@
 
     function statusPillClass(item) {
       const status = String(item.status || '');
+      if (item.duplicate || /duplicate|already|skipped/i.test(status)) return 'pill warn';
       if (item.saved) return 'pill ok';
       if (/failed|needs|missing|error|http/i.test(status)) return 'pill error';
-      if (/duplicate|already|skipped/i.test(status)) return 'pill warn';
       return 'pill';
     }
 
@@ -372,7 +373,7 @@
               <span class="${statusPillClass(item)}">${escapeHtml(item.status)}</span>
               <span class="pill">${escapeHtml(item.file.name)}${item.pendingId ? ' · pending #' + item.pendingId : ''}</span>
               <select class="mini-select" data-index="${index}" data-field="pending_region" ${item.saved || item.pendingId ? 'disabled' : ''}>${pendingRegionOptions(item.pending_region || '')}</select>
-              ${item.suggestedPerson ? `<button class="suggestion" type="button" data-use-suggestion="${index}">Use ${escapeHtml(item.suggestedPerson.name)}</button>` : '<span class="pill warn">No filename match</span>'}
+               ${item.duplicate ? `<span class="pill warn">Already exists${item.existingPersonName ? ` · ${escapeHtml(item.existingPersonName)}` : ''}</span>${item.existingPersonId ? `<a class="suggestion" href="/records?person=${encodeURIComponent(item.existingPersonId)}">Open ${escapeHtml(item.existingPersonName || 'person')}</a>` : ''}` : (item.suggestedPerson ? `<button class="suggestion" type="button" data-use-suggestion="${index}">Use ${escapeHtml(item.suggestedPerson.name)}</button>` : '<span class="pill warn">No filename match</span>')}
             </div>
             <div class="item-grid">
               <input data-index="${index}" data-field="name" value="${escapeHtml(item.name)}" list="people-list" placeholder="Full name" ${item.saved ? 'disabled' : ''}>
@@ -435,10 +436,12 @@
           item.saved = true;
           item.include = false;
           if (payload.status === 'duplicate') {
-            item.removeAfterProcess = true;
             item.status = 'Already exists';
+            item.duplicate = true;
+            item.existingPersonId = payload.person_id || null;
+            item.existingPersonName = payload.person_name || '';
             duplicates += 1;
-            messages.push(`${item.file.name}: already exists`);
+            messages.push(`${item.file.name}: already exists${payload.person_name ? ` for ${payload.person_name}` : ''}`);
           } else {
             item.status = 'Saved';
             saved += 1;
@@ -451,9 +454,8 @@
         statusEl.textContent = `${saved} saved, ${duplicates} already existed, ${failed} need attention.`;
         renderQueue();
       }
-      queue = queue.filter(item => !item.removeAfterProcess);
       saveSelectedBtn.disabled = false;
-      statusEl.textContent = `${saved} saved, ${duplicates} already existed and were removed, ${failed} need attention.${messages.length ? ` ${messages.slice(0, 3).join(' ')}` : ''}`;
+      statusEl.textContent = `${saved} saved · ${duplicates} already existed · ${failed} need attention.${messages.length ? ` ${messages.slice(0, 3).join(' ')}` : ''}`;
       renderQueue();
       await loadPendingImages();
     }

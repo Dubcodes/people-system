@@ -25,6 +25,7 @@ app/help/
 *.zip
 # Narrowly ignore crash/core output created inside the application bind mount.
 app/core
+/postgres/
 
 # Generated exports and local tooling
 people_without_photos_*.csv

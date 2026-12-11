@@ -96,6 +96,7 @@
           <h3>Viewer Layout</h3>
           <label class="switch"><input id="show-side-panel" type="checkbox"> Show the right quick-look panel</label>
           <label class="switch"><input id="large-quick-look" type="checkbox"> Use a larger quick-look panel</label>
+           <label class="field">Quick Look position <select id="quick-look-position"><option value="auto">Auto</option><option value="right">Right side</option><option value="below">Below</option></select></label>
           <label class="switch"><input id="auto-race-mode" type="checkbox"> Auto Race Mode</label>
           <label class="switch"><input id="hover-help" type="checkbox"> Show hover help</label>
           <label class="field">Large panel boost % <input id="quick-look-boost" type="number" min="0" max="500" step="20"></label>
@@ -107,6 +108,7 @@
           <button type="button" id="clear-race-date">Clear Date Override</button>
         </article>
       </div>
+       <p class="subtle" id="viewport-diagnostics">Viewer diagnostics unavailable.</p>
       <div class="card">
         <div class="section-header">
           <div><h3>Theme Colors</h3><p class="subtle">Preset quick-click loads a saved theme. Long-hold a preset to save the current colors there.</p></div>
@@ -169,6 +171,7 @@
     const defaults = {
       showSidePanel: true,
       largeQuickLook: false,
+      quickLookPosition: "auto",
       autoRaceMode: false,
       autoRacePaused: false,
       quickLookBoostPercent: 60,
@@ -187,6 +190,8 @@
     const applicationVersion = document.getElementById("application-version");
     const showSidePanel = document.getElementById("show-side-panel");
     const largeQuickLook = document.getElementById("large-quick-look");
+    const quickLookPosition = document.getElementById("quick-look-position");
+    const viewportDiagnostics = document.getElementById("viewport-diagnostics");
     const hoverHelp = document.getElementById("hover-help");
     const autoRaceMode = document.getElementById("auto-race-mode");
     const quickLookBoost = document.getElementById("quick-look-boost");
@@ -267,6 +272,7 @@
     function hydrateForm() {
       showSidePanel.checked = settings.showSidePanel !== false;
       largeQuickLook.checked = settings.largeQuickLook === true;
+      quickLookPosition.value = ["auto", "right", "below"].includes(settings.quickLookPosition) ? settings.quickLookPosition : "auto";
       hoverHelp.checked = settings.hoverHelp !== false;
       autoRaceMode.checked = settings.autoRaceMode === true;
       const boost = Number(settings.quickLookBoostPercent);
@@ -275,6 +281,7 @@
       Object.entries(colorInputs).forEach(([key, input]) => { input.value = settings.theme[key] || defaultTheme[key]; });
       refreshSwitchLabels();
       updateDateWarning();
+      updateViewportDiagnostics();
     }
 
     function collectSettings() {
@@ -282,6 +289,7 @@
         ...settings,
         showSidePanel: showSidePanel.checked,
         largeQuickLook: largeQuickLook.checked,
+        quickLookPosition: quickLookPosition.value,
         hoverHelp: hoverHelp.checked,
         autoRaceMode: autoRaceMode.checked,
         autoRacePaused: false,
@@ -298,6 +306,7 @@
       applyTheme();
       updateDateWarning();
       refreshSwitchLabels();
+      updateViewportDiagnostics();
       status.textContent = message;
     }
 
@@ -306,6 +315,12 @@
         const input = label.querySelector("input[type='checkbox']");
         label.classList.toggle("active", Boolean(input?.checked));
       });
+    }
+
+    function updateViewportDiagnostics() {
+      const preference = quickLookPosition.value || "auto";
+      const right = preference === "right" || (preference === "auto" && (window.innerWidth > 1050 || (window.innerWidth >= 700 && window.innerHeight >= 500)));
+      viewportDiagnostics.textContent = `Viewer diagnostics: viewport ${window.innerWidth} × ${window.innerHeight}; screen ${screen.width} × ${screen.height}; DPR ${window.devicePixelRatio || 1}; Quick Look ${preference}; effective ${right ? "Right" : "Below"}${document.fullscreenElement ? "; fullscreen" : ""}.`;
     }
 
     function updateDateWarning() {
@@ -512,6 +527,8 @@
     hydrateForm();
     loadApplicationVersion();
     document.querySelectorAll("label.switch input[type='checkbox']").forEach(input => input.addEventListener("change", refreshSwitchLabels));
+    quickLookPosition.addEventListener("change", updateViewportDiagnostics);
+    window.addEventListener("resize", updateViewportDiagnostics);
     Object.values(colorInputs).forEach(input => input.addEventListener("input", () => {
       collectSettings();
       applyTheme();

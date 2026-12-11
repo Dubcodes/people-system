@@ -1,12 +1,15 @@
-"""Read-only relationship intelligence built from the existing People data model."""
+"""Evidence-led relationship intelligence and audited correction helpers."""
 from __future__ import annotations
 
 from collections import Counter
+from datetime import date
+import json
 from typing import Any
 
 from sqlalchemy.orm import Session
 
 from models import Alias, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
+from services.audit_service import record_audit_event
 
 
 KNOWN_HORSE_RELATIONSHIPS = {
@@ -59,6 +62,153 @@ def _is_trainer(person: Person) -> bool:
     return any("trainer" in name.casefold() for name in _role_names(person))
 
 
+def _entry_trainer_ids(entry: RaceEntry) -> set[int]:
+    """Read the primary and legacy text-encoded additional trainer IDs safely."""
+    ids = {entry.trainer_id} if entry.trainer_id else set()
+    raw = (entry.additional_trainer_ids or "").strip()
+    if not raw:
+        return ids
+    try:
+        value = json.loads(raw)
+    except (TypeError, ValueError):
+        value = [part.strip() for part in raw.split(",")]
+    if isinstance(value, dict):
+        value = value.get("ids", [])
+    if not isinstance(value, list):
+        value = [value]
+    for item in value:
+        try:
+            ids.add(int(item))
+        except (TypeError, ValueError):
+            continue
+    return ids
+
+
+def observed_trainers(db: Session, horse_id: int) -> list[dict[str, Any]]:
+    entries = db.query(RaceEntry).filter(RaceEntry.horse_id == horse_id).all()
+    grouped: dict[int, list[RaceEntry]] = {}
+    for entry in entries:
+        for person_id in _entry_trainer_ids(entry):
+            grouped.setdefault(person_id, []).append(entry)
+    output = []
+    for person_id, rows in grouped.items():
+        person = db.get(Person, person_id)
+        if not person or person.deleted_at:
+            continue
+        dated = [row.race.date for row in rows if row.race and row.race.date]
+        tracks = sorted({row.race.track for row in rows if row.race and row.race.track})
+        output.append({**_person_payload(person), "appearances": len(rows), "latest_date": max(dated).isoformat() if dated else None, "tracks": tracks[:6]})
+    return sorted(output, key=lambda item: (-item["appearances"], item["name"].casefold()))
+
+
+def _current_stable_ids(person: Person) -> set[int]:
+    return {item.stable_id for item in _active(person.stable_assignments)}
+
+
+def horse_stable_suggestion(db: Session, horse: Horse) -> dict[str, Any] | None:
+    trainers = observed_trainers(db, horse.id)
+    stable_ids = set()
+    for trainer in trainers:
+        person = db.get(Person, trainer["id"])
+        stable_ids.update(_current_stable_ids(person) if person else set())
+    if len(stable_ids) != 1:
+        return None
+    stable = db.get(Stable, stable_ids.pop())
+    if not stable:
+        return None
+    return {
+        "stable": _stable_payload(stable),
+        "evidence": "Observed trainer evidence agrees on one confirmed current stable.",
+        "observed_trainers": trainers,
+    }
+
+
+def person_stable_suggestion(person: Person) -> dict[str, Any] | None:
+    """Suggest only when every current trainer relationship with a known stable agrees.
+
+    This is deliberately stricter than a best-match score: unknown or conflicting
+    horse stables mean an operator must review the relationship manually.
+    """
+    trainer_links = [
+        link for link in _person_horse_links(person)
+        if "trainer" in link.role.casefold()
+    ]
+    if len(trainer_links) < 2 or any(not link.horse or not link.horse.stable_id for link in trainer_links):
+        return None
+    stable_ids = {link.horse.stable_id for link in trainer_links}
+    if len(stable_ids) != 1:
+        return None
+    stable = next((link.horse.stable for link in trainer_links if link.horse and link.horse.stable), None)
+    if not stable:
+        return None
+    return {
+        "stable": _stable_payload(stable),
+        "evidence": f"{len(trainer_links)} current trainer-linked horses all have this canonical stable.",
+        "horse_count": len(trainer_links),
+    }
+
+
+def set_person_stable(db: Session, person_id: int, stable_id: int | None, *, end_current: bool = False) -> dict[str, Any]:
+    person = db.get(Person, person_id)
+    if not person or person.deleted_at:
+        raise ValueError("Person not found.")
+    current = _active(person.stable_assignments)
+    before = {"stable_ids": [item.stable_id for item in current]}
+    if end_current:
+        for item in current:
+            item.end_date = date.today()
+    else:
+        stable = db.get(Stable, stable_id or 0)
+        if not stable:
+            raise ValueError("Stable not found.")
+        for item in current:
+            if item.stable_id != stable.id:
+                item.end_date = date.today()
+        if not any(item.stable_id == stable.id and item.end_date is None for item in current):
+            db.add(PersonStable(person_id=person.id, stable_id=stable.id))
+    db.flush()
+    after = {"stable_ids": [item.stable_id for item in _active(person.stable_assignments)]}
+    record_audit_event(db, "connections_set_person_stable", "person", person.id, before=before, after=after, actor="edit")
+    db.commit()
+    return after
+
+
+def set_horse_stable(db: Session, horse_id: int, stable_id: int | None) -> dict[str, Any]:
+    horse = db.get(Horse, horse_id)
+    if not horse:
+        raise ValueError("Horse not found.")
+    if stable_id is not None and not db.get(Stable, stable_id):
+        raise ValueError("Stable not found.")
+    before = {"stable_id": horse.stable_id}
+    horse.stable_id = stable_id
+    record_audit_event(db, "connections_set_horse_stable", "horse", horse.id, before=before, after={"stable_id": stable_id}, actor="edit")
+    db.commit()
+    return {"stable_id": stable_id}
+
+
+def set_horse_associate(
+    db: Session, horse_id: int, person_id: int, role: str, *, end: bool = False,
+    start_date: date | None = None, end_date: date | None = None,
+) -> dict[str, Any]:
+    horse, person = db.get(Horse, horse_id), db.get(Person, person_id)
+    if not horse or not person or person.deleted_at or not role.strip():
+        raise ValueError("Horse, active person, and role are required.")
+    links = [link for link in horse.people if link.person_id == person_id and link.end_date is None]
+    before = {"active_links": [{"id": link.id, "role": link.role} for link in links]}
+    if end or end_date:
+        for link in links:
+            link.end_date = end_date or date.today()
+    elif links:
+        links[0].role = role.strip()
+        links[0].start_date = start_date
+    else:
+        db.add(HorsePerson(horse_id=horse.id, person_id=person.id, role=role.strip(), start_date=start_date))
+    db.flush()
+    record_audit_event(db, "connections_set_horse_associate", "horse", horse.id, before=before, after={"person_id": person_id, "role": role, "start_date": start_date, "end_date": end_date or (date.today() if end else None), "ended": end}, actor="edit")
+    db.commit()
+    return {"status": "ok"}
+
+
 def connections_summary(db: Session) -> dict[str, Any]:
     """Return deterministic, read-only counts and bounded relationship gaps."""
     people = db.query(Person).filter(Person.deleted_at.is_(None)).all()
@@ -77,6 +227,24 @@ def connections_summary(db: Session) -> dict[str, Any]:
     people_without_aliases = [person for person in people if not person.aliases]
     sparse_people = [person for person in people if not _person_images(person) and not person.aliases and not _person_stables(person) and not _person_horse_links(person)]
     unusual_links = [link for link in active_horse_links if link.role.casefold().strip() not in KNOWN_HORSE_RELATIONSHIPS]
+    horses_without_stable = [horse for horse in horses if not horse.stable_id]
+    observed_without_confirmed = []
+    trainer_conflicts = []
+    horse_stable_conflicts = []
+    for horse in horses:
+        confirmed_trainers = {link.person_id for link in _active(horse.people) if "trainer" in link.role.casefold()}
+        observed = observed_trainers(db, horse.id)
+        observed_ids = {trainer["id"] for trainer in observed}
+        for trainer in observed:
+            if trainer["id"] not in confirmed_trainers:
+                observed_without_confirmed.append({"id": horse.id, "name": f"{horse.name} → {trainer['name']}", "appearances": trainer["appearances"], "latest_date": trainer["latest_date"], "record_url": "/connections"})
+        if confirmed_trainers and observed_ids and not confirmed_trainers.intersection(observed_ids):
+            trainer_conflicts.append({"id": horse.id, "name": horse.name, "confirmed": ", ".join(link.person.name for link in _active(horse.people) if link.person_id in confirmed_trainers and link.person), "observed": ", ".join(item["name"] for item in observed), "latest_date": max((item["latest_date"] or "" for item in observed), default=None), "record_url": "/connections"})
+        suggested = horse_stable_suggestion(db, horse)
+        if horse.stable_id and suggested and suggested["stable"]["id"] != horse.stable_id:
+            horse_stable_conflicts.append({"id": horse.id, "name": horse.name, "stable": horse.stable.name if horse.stable else None, "suggested_stable": suggested["stable"]["name"], "record_url": "/connections"})
+    multi_current_stables = [person for person in people if len(_active(person.stable_assignments)) > 1]
+    inactive_people_links = [link for link in active_horse_links if link.person and link.person.deleted_at]
     frame_statuses = Counter(_frame_pull_status(item) for item in imports)
 
     def people_gap(label: str, rows: list[Person], reason: str) -> dict[str, Any]:
@@ -104,7 +272,13 @@ def connections_summary(db: Session) -> dict[str, Any]:
             people_gap("People without images", people_without_images, "No active image is linked to this person."),
             people_gap("People without aliases", people_without_aliases, "No alternate name is recorded."),
             people_gap("Sparse relationship records", sparse_people, "No active image, alias, stable, or horse relationship is recorded."),
+            {"key": "horses_without_stable", "label": "Horses without current stable", "count": len(horses_without_stable), "reason": "Horse has no canonical stable assignment.", "items": [{**_horse_payload(horse), "record_url": "/connections"} for horse in horses_without_stable[:50]]},
+            {"key": "observed_trainers_without_confirmed_link", "label": "Observed trainers without confirmed link", "count": len(observed_without_confirmed), "reason": "Recent imported race evidence is not a canonical HorsePerson relationship.", "items": observed_without_confirmed[:50]},
+            {"key": "confirmed_trainer_conflicts", "label": "Confirmed trainer links conflicting with observed evidence", "count": len(trainer_conflicts), "reason": "A horse has observed trainer evidence but none of its confirmed current trainer links match. Review dates before changing history.", "items": trainer_conflicts[:50]},
+            {"key": "horse_stable_conflicts", "label": "Horse stable conflicts", "count": len(horse_stable_conflicts), "reason": "The horse's canonical stable differs from the single stable supported by current observed trainer evidence.", "items": horse_stable_conflicts[:50]},
+            people_gap("Multiple current stable assignments", multi_current_stables, "More than one current PersonStable assignment is present; confirm the active relationship."),
             {"key": "unusual_horse_roles", "label": "Unusual horse-person roles", "count": len(unusual_links), "reason": "Active HorsePerson relationship role is outside the known relationship vocabulary.", "items": [{"id": link.id, "name": f"{link.person.name if link.person else 'Unknown person'} → {link.horse.name if link.horse else 'Unknown horse'}", "role": link.role, "record_url": f"/records?person={link.person_id}"} for link in unusual_links[:50]]},
+            {"key": "inactive_people_horse_links", "label": "Horse links to inactive people", "count": len(inactive_people_links), "reason": "The current relationship points to an inactive person and should be reviewed rather than silently deleted.", "items": [{"id": link.id, "name": f"{link.person.name} → {link.horse.name if link.horse else 'Unknown horse'}", "role": link.role, "record_url": "/connections"} for link in inactive_people_links[:50]]},
             {"key": "frame_pull_attention", "label": "Frame Pull acknowledgement attention", "count": frame_statuses["pending"] + frame_statuses["failed"], "reason": "Imported Frame Pull results are pending acknowledgement or need acknowledgement retry.", "items": [{"id": item.id, "name": item.person.name if item.person else item.original_name or "Unknown person", "status": _frame_pull_status(item), "track": item.track, "race_day": item.race_day, "record_url": f"/records?person={item.person_id}"} for item in imports if _frame_pull_status(item) in {"pending", "failed"}][:50]},
         ],
     }
@@ -139,6 +313,7 @@ def explore_connections(db: Session, entity_type: str, entity_id: int) -> dict[s
         return {
             "entity": {"type": "person", **_person_payload(person)},
             "roles": _role_names(person), "aliases": sorted(item.alias for item in person.aliases), "image_count": len(_person_images(person)),
+            "stable_suggestion": person_stable_suggestion(person),
             "stables": [{**_stable_payload(stable), "people": [_person_payload(item.person) for item in _active(stable.people) if item.person and not item.person.deleted_at][:12], "horses": [_horse_payload(horse) for horse in stable.horses][:12]} for stable in stables],
             "horses": [{**_horse_payload(link.horse), "role": link.role, "stable": link.horse.stable.name if link.horse.stable else None} for link in horse_links],
             "frame_pull": [{"id": item.id, "source_kind": item.source_kind, "track": item.track, "race_day": item.race_day, "role_context": item.role_context, "status": _frame_pull_status(item), "imported_at": item.imported_at.isoformat() if item.imported_at else None} for item in frame_imports],
@@ -162,5 +337,7 @@ def explore_connections(db: Session, entity_type: str, entity_id: int) -> dict[s
             "stable": _stable_payload(horse.stable) if horse.stable else None,
             "people": [{**_person_payload(link.person), "role": link.role} for link in _active(horse.people) if link.person and not link.person.deleted_at],
             "race_entries": [{"race_id": entry.race_id, "track": entry.race.track if entry.race else None, "date": entry.race.date.isoformat() if entry.race and entry.race.date else None, "race_number": entry.race.race_number if entry.race else None, "horse_number": entry.horse_number} for entry in entries],
+            "observed_trainers": observed_trainers(db, horse.id),
+            "stable_suggestion": horse_stable_suggestion(db, horse),
         }
     return None

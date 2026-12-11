@@ -24,6 +24,7 @@ class ViewerStateUpdate(BaseModel):
     selected_entity_type: str | None = None
     selected_horse_id: int | None = None
     operator_highlight_person_id: int | None = None
+    viewer_highlight_person_id: int | None = None
     selected_track: str | None = None
     selected_race_id: int | None = None
     pre_mode: bool | None = None
@@ -31,6 +32,7 @@ class ViewerStateUpdate(BaseModel):
     clear_selected: bool = False
     clear_selection_context: bool = False
     clear_operator_highlight: bool = False
+    clear_viewer_highlight: bool = False
     mutation_id: int | None = None
     auto_transition: bool = False
     auto_mutation_id: int | None = None
@@ -48,6 +50,7 @@ class ViewerPreferencesUpdate(BaseModel):
 def _blank_state() -> dict:
     return {"selected_person_id": None, "selected_entity_type": None, "selected_horse_id": None,
             "operator_highlight_person_id": None, "operator_highlight_expires_at": None,
+            "viewer_highlight_person_id": None, "viewer_highlight_expires_at": None,
             "selected_track": None, "selected_race_id": None, "pre_mode": True, "race_date": None,
             "director_token": None, "director_lease_expires_at": None,
             "auto_control_token": None,
@@ -101,6 +104,10 @@ def _prune(region: str) -> None:
         state["operator_highlight_person_id"] = None
         state["operator_highlight_expires_at"] = None
         _increment_revision(region)
+    if state["viewer_highlight_expires_at"] and now >= state["viewer_highlight_expires_at"]:
+        state["viewer_highlight_person_id"] = None
+        state["viewer_highlight_expires_at"] = None
+        _increment_revision(region)
     if state["director_lease_expires_at"] and now >= state["director_lease_expires_at"]:
         state["director_token"] = None
         state["director_lease_expires_at"] = None
@@ -133,11 +140,12 @@ def _serialise_state(region: str, token: str | None = None) -> dict:
         state.setdefault(key, value)
     is_director = _is_director(region, token, renew=True)
     payload = {key: value for key, value in state.items()
-               if key not in {"operator_highlight_expires_at", "director_token", "director_lease_expires_at",
+               if key not in {"operator_highlight_expires_at", "viewer_highlight_expires_at", "director_token", "director_lease_expires_at",
                               "auto_control_token", "director_mutation_id", "auto_mutation_id", "selection_context"}}
     payload.update({
         "region": region,
         "operator_highlight_expires_at": state["operator_highlight_expires_at"].isoformat() if state["operator_highlight_expires_at"] else None,
+        "viewer_highlight_expires_at": state["viewer_highlight_expires_at"].isoformat() if state["viewer_highlight_expires_at"] else None,
         "director": {"active": bool(state["director_token"]), "is_director": is_director,
                      "lease_expires_at": state["director_lease_expires_at"].isoformat() if state["director_lease_expires_at"] else None,
                      "mutation_id": state["director_mutation_id"] if is_director else None},
@@ -227,6 +235,7 @@ def update_viewer_state(
     if fields_set is None:
         fields_set = getattr(payload, "__fields_set__", set())
     director_fields = {"selected_person_id", "selected_entity_type", "selected_horse_id", "selected_track", "selected_race_id", "pre_mode", "race_date"}
+    viewer_highlight_fields = {"viewer_highlight_person_id", "clear_viewer_highlight"}
     changes_primary = payload.clear_selected or payload.clear_selection_context or bool(director_fields & set(fields_set))
     if payload.auto_transition:
         auto_fields = {"auto_transition", "auto_mutation_id", "selected_track", "selected_race_id", "pre_mode", "race_date", "clear_selection_context"}
@@ -237,6 +246,9 @@ def update_viewer_state(
         if payload.auto_mutation_id is None or payload.auto_mutation_id <= state["auto_mutation_id"]:
             raise HTTPException(status_code=409, detail="Stale automatic race transition ignored.")
         state["auto_mutation_id"] = payload.auto_mutation_id
+    elif viewer_highlight_fields & set(fields_set):
+        if set(fields_set) - viewer_highlight_fields:
+            raise HTTPException(status_code=403, detail="Viewer highlights may only change the temporary blue highlight.")
     elif changes_primary:
         if not _is_director(region, x_director_control, renew=True):
             raise HTTPException(status_code=403, detail="Active Director Control is required to change shared race or primary selection.")
@@ -257,6 +269,11 @@ def update_viewer_state(
     elif payload.operator_highlight_person_id is not None:
         state["operator_highlight_person_id"] = payload.operator_highlight_person_id
         state["operator_highlight_expires_at"] = datetime.now(timezone.utc) + timedelta(seconds=30)
+    if payload.clear_viewer_highlight:
+        state["viewer_highlight_person_id"] = state["viewer_highlight_expires_at"] = None
+    elif payload.viewer_highlight_person_id is not None:
+        state["viewer_highlight_person_id"] = payload.viewer_highlight_person_id
+        state["viewer_highlight_expires_at"] = datetime.now(timezone.utc) + timedelta(seconds=30)
     for key in ("selected_track", "selected_race_id", "pre_mode", "race_date"):
         if key in fields_set:
             state[key] = getattr(payload, key)

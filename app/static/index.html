@@ -299,6 +299,12 @@
       .horse-number-strip button, .horse-number-choices button, .person-link { width:auto; }
       .location-menu, .location-menu summary { width: 100%; }
     }
+    /* Device-local override for browsers whose CSS viewport understates tablet width. */
+    .layout.quick-look-right { grid-template-columns:minmax(0,1fr) minmax(180px,min(38vw,220px)); }
+    .layout.quick-look-right.large-side { grid-template-columns:minmax(0,1fr) minmax(190px,min(40vw,220px)); }
+    .layout.quick-look-right input { min-width:0; }
+    .layout.quick-look-below { grid-template-columns:1fr; }
+    .layout.quick-look-below .side-panel { position:static; max-height:none; }
   </style>
 </head>
 <body>
@@ -442,6 +448,7 @@
     let lastOverview = null;
     const horseAssociateCache = new Map();
     let operatorHighlightPersonId = null;
+    let viewerHighlightPersonId = null;
     let detailRequestId = 0;
     let lastPublishedStateKey = "";
     let regionScope = "current";
@@ -467,6 +474,7 @@
     let autoMutationId = Date.now();
     let directorClientId = sessionStorage.getItem("peopleSystemDirectorClientId") || window.crypto?.randomUUID?.() || `viewer-${Date.now()}-${Math.random()}`;
     let followerSelectedTimer = null;
+    const quickLookPosition = ["auto", "right", "below"].includes(settings.quickLookPosition) ? settings.quickLookPosition : "auto";
     sessionStorage.setItem("peopleSystemDirectorClientId", directorClientId);
 
     function directorHeaders(extra = {}) {
@@ -522,7 +530,7 @@
     }
 
     function saveViewerSettings() {
-      localStorage.setItem("peopleSystemSettings", JSON.stringify({ ...settings, showSidePanel, largeQuickLook, quickLookBoostPercent, raceDateOverride, raceDateOverrideSetOn: raceDateOverride ? nzTodayKey() : "", autoRaceMode, autoRacePaused: false, theme }));
+      localStorage.setItem("peopleSystemSettings", JSON.stringify({ ...settings, showSidePanel, largeQuickLook, quickLookPosition, quickLookBoostPercent, raceDateOverride, raceDateOverrideSetOn: raceDateOverride ? nzTodayKey() : "", autoRaceMode, autoRacePaused: false, theme }));
     }
 
     function updateImageVisibilityToggle() {
@@ -622,6 +630,7 @@
     function setFollowerSelection(personId) {
       if (followerSelectedTimer) window.clearTimeout(followerSelectedTimer);
       followerSelectedPersonId = Number(personId);
+      publishViewerHighlight(followerSelectedPersonId);
       followerSelectedTimer = window.setTimeout(() => {
         if (followerSelectedPersonId === Number(personId)) clearFollowerSelection({ restoreDirector: true });
       }, 30000);
@@ -631,6 +640,8 @@
       const scaledBoost = quickLookBoostPercent * 1.8;
       document.documentElement.style.setProperty("--quick-look-large-width", `${Math.round(250 * (1 + scaledBoost / 100))}px`);
       layout.classList.toggle("large-side", largeQuickLook);
+      layout.classList.toggle("quick-look-right", showSidePanel && quickLookPosition === "right");
+      layout.classList.toggle("quick-look-below", showSidePanel && quickLookPosition === "below");
       wireQuickLookSizeButton();
     }
 
@@ -798,7 +809,7 @@
       const review = needsNameReview(person) ? `<span class="chip review-chip">Review name</span>` : "";
       const selectedClass = person.id === selectedPersonId ? " selected-person" : "";
       const operatorClass = person.id === operatorHighlightPersonId ? " operator-highlight" : "";
-      const followerClass = person.id === followerSelectedPersonId ? " follower-selected" : "";
+      const followerClass = person.id === (followerSelectedPersonId || viewerHighlightPersonId) ? " follower-selected" : "";
       return `
         <article class="card${selectedClass}${operatorClass}${followerClass}" data-person-id="${person.id}">
           ${image}
@@ -830,7 +841,7 @@
         const personId = Number(card.dataset.personId);
         card.classList.toggle("selected-person", personId === selectedPersonId);
         card.classList.toggle("operator-highlight", personId === operatorHighlightPersonId);
-        card.classList.toggle("follower-selected", personId === followerSelectedPersonId);
+        card.classList.toggle("follower-selected", personId === (followerSelectedPersonId || viewerHighlightPersonId));
       });
     }
 
@@ -1222,12 +1233,24 @@
       }
     }
 
-    function applyOperatorHighlight(state) {
+    async function publishViewerHighlight(personId) {
+      try {
+        const response = await fetchWithTimeout("/api/viewer-state", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ viewer_highlight_person_id: Number(personId) }) });
+        applySharedHighlights(await response.json());
+      } catch (_) {}
+    }
+
+    function applySharedHighlights(state) {
       const nextOperatorHighlight = state.operator_highlight_person_id === null || state.operator_highlight_person_id === undefined
         ? null
         : Number(state.operator_highlight_person_id);
       if (operatorHighlightPersonId !== nextOperatorHighlight) {
         operatorHighlightPersonId = nextOperatorHighlight;
+        applyCardHighlights();
+      }
+      const nextViewerHighlight = state.viewer_highlight_person_id === null || state.viewer_highlight_person_id === undefined ? null : Number(state.viewer_highlight_person_id);
+      if (viewerHighlightPersonId !== nextViewerHighlight) {
+        viewerHighlightPersonId = nextViewerHighlight;
         applyCardHighlights();
       }
     }
@@ -1352,7 +1375,7 @@
         }
         lastStateRuntimeId = state.runtime_id || lastStateRuntimeId;
         noteStateSuccess();
-        applyOperatorHighlight(state);
+        applySharedHighlights(state);
         updateDirectorPresentation(state.director);
         if (shouldReconcile) await reconcileAuthoritativeViewerState(state);
       } catch (_) {
@@ -1395,7 +1418,7 @@
         const state = await response.json();
         lastStateRuntimeId = state.runtime_id || lastStateRuntimeId;
         noteStateSuccess();
-        applyOperatorHighlight(state);
+        applySharedHighlights(state);
         updateDirectorPresentation(state.director);
         return true;
       } catch (_) {

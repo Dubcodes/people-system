@@ -22,7 +22,7 @@
     <div id="notice" class="notice hidden"></div>
     <div id="items" class="grid"></div>
   </main>
-  <script src="/static/admin_gate.js"></script>
+  <script src="/static/admin_gate.js?v=5"></script>
   <script>
     const $=s=>document.querySelector(s),escapeHtml=v=>String(v??'').replace(/[&<>'"]/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;',"'":'&#39;','"':'&quot;'}[c]));
     async function request(path,options={}){const r=await fetch(path,{...options,headers:window.adminHeaders?window.adminHeaders(options.headers||{}):(options.headers||{})});if(!r.ok)throw new Error((await r.json().catch(()=>({}))).detail||'Request failed');return r.json()}
@@ -34,7 +34,7 @@
     async function loadPortraits(){for(const image of document.querySelectorAll('[data-portrait-url]')){try{const response=await fetch(image.dataset.portraitUrl,{headers:window.adminHeaders?window.adminHeaders():{}});if(!response.ok)continue;image.src=URL.createObjectURL(await response.blob())}catch(_){}}}
     async function importResult(url,key){const personId=document.querySelector(`[data-source="${key}"]`).value;if(!personId){alert('Choose the existing People person first.');return}if(!window.requireEditPin||!await window.requireEditPin('Enter Edit PIN to import this portrait'))return;try{await request(url,{method:'POST',headers:window.adminHeaders({'Content-Type':'application/json'}),body:JSON.stringify({person_id:Number(personId),make_preferred:document.querySelector(`[data-preferred="${key}"]`).checked})});await load()}catch(e){alert(e.message)}}
     async function connection(){const s=await request('/api/frame-pull/status');$('#connection').textContent=s.state==='connected'?`Connected to Frame Pull service v${s.version}`:(s.message||'Frame Pull unavailable')}
-    const initial=new URLSearchParams(location.search);for(const key of ['state','name','track'])if(initial.has(key)&&$(`#${key}`))$(`#${key}`).value=initial.get(key);$('#refresh').onclick=load;$('#state').onchange=load;$('#name').onchange=load;$('#track').onchange=load;connection();load();
+    const initial=new URLSearchParams(location.search);for(const key of ['state','name','track'])if(initial.has(key)&&$(`#${key}`))$(`#${key}`).value=initial.get(key);$('#refresh').onclick=load;$('#state').onchange=load;$('#name').onchange=load;$('#track').onchange=load;(async()=>{if(!await window.peopleEditAuthReady){$('#connection').textContent='Edit PIN required.';return}await connection();await load()})();
   </script>
 </body>
 </html>

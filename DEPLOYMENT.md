@@ -4,6 +4,8 @@ Production source is checked out at `/home/mainuser/people-system`. The applicat
 
 Git is authoritative for application source. The Portainer Web Editor stack remains authoritative for container lifecycle and runtime configuration. Do not casually run this repository's `docker compose up` on production: it is not the current production stack. Runtime media and database directories are not Git-controlled.
 
+Frame Pull is configured only at runtime with `FRAME_PULL_BASE_URL` and `FRAME_PULL_API_TOKEN`. The People backend alone reads the bearer token; browser pages use People APIs protected by the Edit PIN and must never receive the bridge URL token.
+
 For a safe future source deployment:
 
 1. Verify the production working tree is clean.

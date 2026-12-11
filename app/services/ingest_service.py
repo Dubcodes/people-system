@@ -224,6 +224,7 @@ def _duplicate_response(image: Image, message: str) -> IngestResponse:
         person_id=image.person_id,
         image_id=image.id,
         image_url=_image_url(image),
+        person_name=image.person.name if image.person else None,
         source_region=image.source_region,
         message=message,
     )
