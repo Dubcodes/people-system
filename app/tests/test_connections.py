@@ -149,6 +149,28 @@ class ConnectionsServiceTest(unittest.TestCase):
             detail = explore_connections(self.db, "person", self.trainer.id)
             self.assertEqual(detail["stables"], [])
 
+    def test_associate_date_writes_allow_history_and_validate_bounds(self):
+        with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer")
+            trainer = self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id, role="Trainer").one()
+            self.assertIsNone(trainer.start_date)
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2026, 1, 1))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer")
+            self.assertEqual(trainer.start_date, date(2026, 1, 1))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", end_date=date(2026, 12, 20))
+            self.assertEqual(trainer.end_date, date(2026, 12, 20))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Jockey", start_date=date(2027, 1, 1))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Owner", start_date=date(2025, 1, 1), end_date=date(2025, 12, 31))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Associate", end_date=date(2026, 1, 1))
+            self.assertEqual(self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id, role="Owner").one().end_date, date(2025, 12, 31))
+            with self.assertRaises(ValueError):
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "Owner", start_date=date(2026, 2, 1), end_date=date(2026, 1, 1))
+            with self.assertRaises(ValueError):
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2026, 12, 21))
+            with self.assertRaises(ValueError):
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "Owner", end=True)
+            self.assertEqual(trainer.end_date, date(2026, 12, 20))
+
     def test_latest_trainer_cohort_excludes_historical_conflict(self):
         old = self.db.query(Race).one()
         old_entry = self.db.query(RaceEntry).one()

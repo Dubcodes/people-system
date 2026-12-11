@@ -13,7 +13,7 @@ from services.instance_service import instance_id
 from services.region_service import allowed_regions, default_region, normalize_region
 from services.race_day_service import races_for_race_day, resolve_current_race_day
 from services.search_service import values_match_search
-from services.time_service import local_today
+from services.time_service import is_active_on_date, local_today
 from schemas import ActionResponse, ImageUpdate, PersonDetail, PersonUpdate, RaceEntrySummary, RacePickerItem, RaceSummary, TimelineItem, ViewerOverview, ViewerPerson
 
 
@@ -567,7 +567,7 @@ def get_viewer_overview(db: Session, search: Optional[str] = None, race_id: Opti
                 associated_person_ids = list(dict.fromkeys(
                     link.person_id
                     for link in entry.horse.people
-                    if link.end_date is None
+                    if is_active_on_date(link.start_date, link.end_date, viewer_day)
                     and "jockey" not in link.role.lower()
                     and link.person
                     and not link.person.deleted_at
@@ -598,7 +598,7 @@ def get_viewer_overview(db: Session, search: Optional[str] = None, race_id: Opti
                 linked_person_ids.extend(
                     link.person_id
                     for link in entry.horse.people
-                    if link.end_date is None and link.role.lower() in HORSE_CONTEXT_RACE_ROLE_NAMES and link.person and not link.person.deleted_at
+                    if is_active_on_date(link.start_date, link.end_date, viewer_day) and link.role.lower() in HORSE_CONTEXT_RACE_ROLE_NAMES and link.person and not link.person.deleted_at
                 )
             for person_id in linked_person_ids:
                 if person_id and person_id not in seen:

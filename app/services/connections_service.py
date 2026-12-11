@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from models import Alias, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
 from services.audit_service import record_audit_event
-from services.time_service import local_today
+from services.time_service import is_active_on_date, local_today
 
 
 KNOWN_HORSE_RELATIONSHIPS = {
@@ -33,7 +33,7 @@ def _horse_payload(horse: Horse) -> dict[str, Any]:
 
 def _active(items):
     today = local_today()
-    return [item for item in items if (item.start_date is None or item.start_date <= today) and (item.end_date is None or item.end_date >= today)]
+    return [item for item in items if is_active_on_date(item.start_date, item.end_date, today)]
 
 
 def _frame_pull_status(item: FramePullImport) -> str:
@@ -197,20 +197,31 @@ def set_horse_associate(
     horse, person = db.get(Horse, horse_id), db.get(Person, person_id)
     if not horse or not person or person.deleted_at or not role.strip():
         raise ValueError("Horse, active person, and role are required.")
+    if start_date and end_date and start_date > end_date:
+        raise ValueError("Start date must not be after the final active date.")
     normalized_role = " ".join(role.casefold().split())
     links = [link for link in horse.people if link.person_id == person_id and " ".join(link.role.casefold().split()) == normalized_role and _active([link])]
     before = {"links": [{"id": link.id, "role": link.role, "start_date": link.start_date, "end_date": link.end_date} for link in links]}
     created = None
-    if end or end_date:
-        if not links:
-            raise ValueError("Current relationship with that role was not found.")
+    if end and not links:
+        raise ValueError("Current relationship with that role was not found.")
+    final_date = end_date or (local_today() if end else None)
+    if links:
         for link in links:
-            link.end_date = end_date or local_today()
+            resulting_start = start_date if start_date is not None else link.start_date
+            resulting_end = final_date if final_date is not None else link.end_date
+            if resulting_start and resulting_end and resulting_start > resulting_end:
+                raise ValueError("Start date must not be after the final active date.")
+    if final_date is not None and links:
+        for link in links:
+            if start_date is not None:
+                link.start_date = start_date
+            link.end_date = final_date
     elif links:
         if start_date is not None:
             links[0].start_date = start_date
     else:
-        created = HorsePerson(horse_id=horse.id, person_id=person.id, role=role.strip(), start_date=start_date)
+        created = HorsePerson(horse_id=horse.id, person_id=person.id, role=role.strip(), start_date=start_date, end_date=end_date)
         db.add(created)
     db.flush()
     targeted = [link for link in horse.people if link.person_id == person_id and " ".join(link.role.casefold().split()) == normalized_role]
