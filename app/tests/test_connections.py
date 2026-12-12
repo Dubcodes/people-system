@@ -1,4 +1,5 @@
 import os
+import json
 import re
 import sys
 import unittest
@@ -15,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from database import Base
 from models import Alias, AuditEvent, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
 from services.connections_service import connections_summary, explore_connections, horse_stable_suggestion, person_stable_suggestion, search_connections, set_horse_associate, set_horse_stable, set_person_stable
+from services.people_service import _to_viewer_person
 
 
 class ConnectionsServiceTest(unittest.TestCase):
@@ -148,6 +150,66 @@ class ConnectionsServiceTest(unittest.TestCase):
             self.db.commit()
             detail = explore_connections(self.db, "person", self.trainer.id)
             self.assertEqual(detail["stables"], [])
+
+    def test_stable_switch_is_immediate_and_historical_viewer_is_correct(self):
+        today = date(2026, 12, 12)
+        old = PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2025, 1, 1))
+        new_stable = Stable(name="New Racing")
+        self.db.add_all([old, new_stable])
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=today):
+            after = set_person_stable(self.db, self.trainer.id, new_stable.id)
+            self.assertEqual(after["stable_ids"], [new_stable.id])
+            self.assertEqual([item["name"] for item in explore_connections(self.db, "person", self.trainer.id)["stables"]], ["New Racing"])
+        new = self.db.query(PersonStable).filter_by(person_id=self.trainer.id, stable_id=new_stable.id).one()
+        self.assertEqual(old.end_date, date(2026, 12, 11))
+        self.assertEqual(new.start_date, today)
+        self.assertIsNone(new.end_date)
+        self.assertEqual(_to_viewer_person(self.trainer, today).stables, ["New Racing"])
+        self.assertEqual(_to_viewer_person(self.trainer, date(2026, 12, 11)).stables, ["Marsh Racing"])
+        event = self.db.query(AuditEvent).filter_by(action="connections_set_person_stable").one()
+        self.assertEqual(json.loads(event.before_json)["stable_ids"], [self.stable.id])
+        self.assertEqual(json.loads(event.after_json), {"stable_ids": [new_stable.id], "effective_date": today.isoformat()})
+
+    def test_brand_new_stable_starts_on_nz_today(self):
+        today = date(2026, 12, 12)
+        with patch("services.connections_service.local_today", return_value=today):
+            after = set_person_stable(self.db, self.trainer.id, self.stable.id)
+        assignment = self.db.query(PersonStable).filter_by(person_id=self.trainer.id).one()
+        self.assertEqual(after["stable_ids"], [self.stable.id])
+        self.assertEqual(assignment.start_date, today)
+        self.assertIsNone(assignment.end_date)
+
+    def test_existing_target_with_future_end_is_not_duplicated_and_legacy_overlap_closes(self):
+        today = date(2026, 12, 12)
+        second = Stable(name="Second Stable")
+        target = PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2026, 1, 1), end_date=date(2026, 12, 31))
+        self.db.add_all([second, target])
+        self.db.flush()
+        other = PersonStable(person_id=self.trainer.id, stable_id=second.id, start_date=date(2025, 1, 1))
+        self.db.add(other)
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=today):
+            after = set_person_stable(self.db, self.trainer.id, self.stable.id)
+            self.assertEqual(after["stable_ids"], [self.stable.id])
+            set_person_stable(self.db, self.trainer.id, self.stable.id)
+        self.assertEqual(self.db.query(PersonStable).filter_by(person_id=self.trainer.id, stable_id=self.stable.id).count(), 1)
+        self.assertEqual(target.end_date, date(2026, 12, 31))
+        self.assertEqual(other.end_date, date(2026, 12, 11))
+
+    def test_end_now_rejects_same_day_start_and_never_creates_invalid_range(self):
+        today = date(2026, 12, 12)
+        new = PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=today)
+        self.db.add(new)
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=today):
+            with self.assertRaisesRegex(ValueError, "beginning today"):
+                set_person_stable(self.db, self.trainer.id, None, end_current=True)
+            self.assertIsNone(new.end_date)
+            new.start_date = date(2026, 1, 1)
+            self.db.commit()
+            self.assertEqual(set_person_stable(self.db, self.trainer.id, None, end_current=True)["stable_ids"], [])
+        self.assertEqual(new.end_date, date(2026, 12, 11))
 
     def test_associate_date_writes_allow_history_and_validate_bounds(self):
         with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):

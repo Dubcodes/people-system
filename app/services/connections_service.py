@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 import json
 from typing import Any
 
@@ -156,23 +156,27 @@ def set_person_stable(db: Session, person_id: int, stable_id: int | None, *, end
     person = db.get(Person, person_id)
     if not person or person.deleted_at:
         raise ValueError("Person not found.")
+    today = local_today()
+    yesterday = today - timedelta(days=1)
     current = _active(person.stable_assignments)
     before = {"stable_ids": [item.stable_id for item in current]}
     if end_current:
-        for item in current:
-            item.end_date = local_today()
+        to_close = current
     else:
         stable = db.get(Stable, stable_id or 0)
         if not stable:
             raise ValueError("Stable not found.")
-        for item in current:
-            if item.stable_id != stable.id:
-                item.end_date = local_today()
-        if not any(item.stable_id == stable.id and item.end_date is None for item in current):
-            db.add(PersonStable(person_id=person.id, stable_id=stable.id))
+        target_current = any(item.stable_id == stable.id for item in current)
+        to_close = [item for item in current if item.stable_id != stable.id]
+    if any(item.start_date and item.start_date > yesterday for item in to_close):
+        raise ValueError("A stable assignment beginning today cannot be ended now without an invalid date range. Edit its timeline explicitly.")
+    for item in to_close:
+        item.end_date = yesterday
+    if not end_current and not target_current:
+        db.add(PersonStable(person_id=person.id, stable_id=stable.id, start_date=today))
     db.flush()
-    after = {"stable_ids": [item.stable_id for item in _active(person.stable_assignments)]}
-    record_audit_event(db, "connections_set_person_stable", "person", person.id, before=before, after=after, actor="edit")
+    after = {"stable_ids": [item.stable_id for item in _active(db.query(PersonStable).filter(PersonStable.person_id == person.id).all())]}
+    record_audit_event(db, "connections_set_person_stable", "person", person.id, before={**before, "effective_date": today.isoformat()}, after={**after, "effective_date": today.isoformat()}, actor="edit")
     db.commit()
     return after
 
