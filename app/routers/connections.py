@@ -6,6 +6,7 @@ from sqlalchemy.orm import Session
 from database import SessionLocal
 from services.auth_service import require_edit_pin
 from services.connections_service import connections_summary, explore_connections, search_connections, set_horse_associate, set_horse_stable, set_person_stable
+from services.connections_intelligence_service import build_intelligence_graph
 
 
 router = APIRouter(prefix="/api/connections", tags=["connections"])
@@ -31,6 +32,16 @@ def _optional_date(value) -> date | None:
 @router.get("/summary")
 def summary(db: Session = Depends(get_db), _: None = Depends(require_edit_pin)):
     return connections_summary(db)
+
+
+@router.get("/intelligence/graph")
+def intelligence_graph(entity_type: str | None = Query(default=None, pattern="^(person|horse|stable)$"),
+                       entity_id: int | None = Query(default=None, ge=1),
+                       minimum_strength: int = Query(default=0, ge=0, le=100),
+                       db: Session = Depends(get_db), _: None = Depends(require_edit_pin)):
+    if bool(entity_type) != bool(entity_id):
+        raise HTTPException(422, "Entity type and ID must be supplied together.")
+    return build_intelligence_graph(db, entity_type, entity_id, minimum_strength)
 
 
 @router.get("/search")
