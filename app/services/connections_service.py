@@ -10,7 +10,7 @@ from sqlalchemy.orm import Session
 
 from models import Alias, FramePullImport, Horse, HorsePerson, Image, Person, PersonRole, PersonStable, Race, RaceEntry, RaceMeeting, Role, Stable
 from services.audit_service import record_audit_event
-from services.time_service import is_active_on_date, local_today
+from services.time_service import is_active_on_date, local_today, periods_overlap
 
 
 KNOWN_HORSE_RELATIONSHIPS = {
@@ -168,12 +168,21 @@ def set_person_stable(db: Session, person_id: int, stable_id: int | None, *, end
             raise ValueError("Stable not found.")
         target_current = any(item.stable_id == stable.id for item in current)
         to_close = [item for item in current if item.stable_id != stable.id]
+        scheduled_target = None
+        if not target_current:
+            future_targets = [item for item in person.stable_assignments if item.stable_id == stable.id and item.start_date and item.start_date > today]
+            if len(future_targets) > 1:
+                raise ValueError("Multiple future assignments to this stable exist. Edit the timeline explicitly.")
+            scheduled_target = future_targets[0] if future_targets else None
     if any(item.start_date and item.start_date > yesterday for item in to_close):
         raise ValueError("A stable assignment beginning today cannot be ended now without an invalid date range. Edit its timeline explicitly.")
     for item in to_close:
         item.end_date = yesterday
     if not end_current and not target_current:
-        db.add(PersonStable(person_id=person.id, stable_id=stable.id, start_date=today))
+        if scheduled_target is not None:
+            scheduled_target.start_date = today
+        else:
+            db.add(PersonStable(person_id=person.id, stable_id=stable.id, start_date=today))
     db.flush()
     after = {"stable_ids": [item.stable_id for item in _active(db.query(PersonStable).filter(PersonStable.person_id == person.id).all())]}
     record_audit_event(db, "connections_set_person_stable", "person", person.id, before={**before, "effective_date": today.isoformat()}, after={**after, "effective_date": today.isoformat()}, actor="edit")
@@ -204,18 +213,22 @@ def set_horse_associate(
     if start_date and end_date and start_date > end_date:
         raise ValueError("Start date must not be after the final active date.")
     normalized_role = " ".join(role.casefold().split())
-    links = [link for link in horse.people if link.person_id == person_id and " ".join(link.role.casefold().split()) == normalized_role and _active([link])]
+    same_role = [link for link in horse.people if link.person_id == person_id and " ".join(link.role.casefold().split()) == normalized_role]
+    links = [link for link in same_role if _active([link])]
     before = {"links": [{"id": link.id, "role": link.role, "start_date": link.start_date, "end_date": link.end_date} for link in links]}
     created = None
     if end and not links:
         raise ValueError("Current relationship with that role was not found.")
+    if len(links) > 1:
+        raise ValueError(f"Multiple current {role.strip()} periods exist. Edit the timeline explicitly.")
     final_date = end_date or (local_today() if end else None)
-    if links:
-        for link in links:
-            resulting_start = start_date if start_date is not None else link.start_date
-            resulting_end = final_date if final_date is not None else link.end_date
-            if resulting_start and resulting_end and resulting_start > resulting_end:
-                raise ValueError("Start date must not be after the final active date.")
+    edited = links[0] if links else None
+    resulting_start = start_date if start_date is not None else (edited.start_date if edited else None)
+    resulting_end = final_date if final_date is not None else (edited.end_date if edited else None)
+    if resulting_start and resulting_end and resulting_start > resulting_end:
+        raise ValueError("Start date must not be after the final active date.")
+    if any(periods_overlap(resulting_start, resulting_end, other.start_date, other.end_date) for other in same_role if other is not edited):
+        raise ValueError(f"This {role.strip()} relationship would overlap an existing {role.strip()} period. Edit the existing timeline instead.")
     if final_date is not None and links:
         for link in links:
             if start_date is not None:

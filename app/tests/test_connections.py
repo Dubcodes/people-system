@@ -180,6 +180,39 @@ class ConnectionsServiceTest(unittest.TestCase):
         self.assertEqual(assignment.start_date, today)
         self.assertIsNone(assignment.end_date)
 
+    def test_future_target_is_reused_with_existing_end_preserved(self):
+        today = date(2026, 12, 12)
+        for future_end in (None, date(2027, 12, 31)):
+            with self.subTest(future_end=future_end):
+                assignment = PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2027, 1, 1), end_date=future_end)
+                self.db.add(assignment)
+                self.db.commit()
+                with patch("services.connections_service.local_today", return_value=today):
+                    self.assertEqual(set_person_stable(self.db, self.trainer.id, self.stable.id)["stable_ids"], [self.stable.id])
+                self.assertEqual(self.db.query(PersonStable).filter_by(person_id=self.trainer.id).count(), 1)
+                self.assertEqual(assignment.start_date, today)
+                self.assertEqual(assignment.end_date, future_end)
+                self.db.delete(assignment)
+                self.db.commit()
+
+    def test_multiple_future_targets_reject_without_changing_timeline(self):
+        rows = [PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2027, 1, 1), end_date=date(2027, 6, 1)), PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2027, 7, 1))]
+        self.db.add_all(rows)
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):
+            with self.assertRaisesRegex(ValueError, "Multiple future assignments"):
+                set_person_stable(self.db, self.trainer.id, self.stable.id)
+        self.assertEqual([row.start_date for row in rows], [date(2027, 1, 1), date(2027, 7, 1)])
+
+    def test_completed_target_history_remains_when_new_period_starts(self):
+        old = PersonStable(person_id=self.trainer.id, stable_id=self.stable.id, start_date=date(2024, 1, 1), end_date=date(2024, 12, 31))
+        self.db.add(old)
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):
+            set_person_stable(self.db, self.trainer.id, self.stable.id)
+        rows = self.db.query(PersonStable).filter_by(person_id=self.trainer.id).order_by(PersonStable.start_date).all()
+        self.assertEqual([(row.start_date, row.end_date) for row in rows], [(date(2024, 1, 1), date(2024, 12, 31)), (date(2026, 12, 12), None)])
+
     def test_existing_target_with_future_end_is_not_duplicated_and_legacy_overlap_closes(self):
         today = date(2026, 12, 12)
         second = Stable(name="Second Stable")
@@ -232,6 +265,37 @@ class ConnectionsServiceTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 set_horse_associate(self.db, self.horse.id, self.trainer.id, "Owner", end=True)
             self.assertEqual(trainer.end_date, date(2026, 12, 20))
+
+    def test_same_role_future_overlap_and_inclusive_boundary_are_rejected(self):
+        future = HorsePerson(horse_id=self.horse.id, person_id=self.trainer.id, role="Trainer", start_date=date(2027, 1, 1))
+        self.db.add(future)
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=date(2026, 12, 12)):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "trainer")
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2026, 12, 12), end_date=date(2026, 12, 31))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Stable Representative")
+        self.assertEqual(self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id, role="Trainer").count(), 2)
+        self.assertEqual(future.start_date, date(2027, 1, 1))
+
+    def test_inclusive_boundary_and_expansion_into_other_period(self):
+        old = HorsePerson(horse_id=self.horse.id, person_id=self.trainer.id, role="Trainer", start_date=date(2026, 1, 1), end_date=date(2027, 1, 1))
+        self.db.add(old)
+        self.db.commit()
+        with patch("services.connections_service.local_today", return_value=date(2027, 2, 1)):
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2027, 1, 1))
+            set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2027, 1, 2))
+            with self.assertRaisesRegex(ValueError, "overlap"):
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=date(2026, 12, 31))
+
+    def test_multiple_non_overlapping_historical_role_periods(self):
+        periods = [(date(2024, 1, 1), date(2024, 12, 31)), (date(2025, 6, 1), date(2025, 12, 31)), (date(2026, 3, 1), None)]
+        with patch("services.connections_service.local_today", return_value=date(2026, 2, 1)):
+            for start, end in periods:
+                set_horse_associate(self.db, self.horse.id, self.trainer.id, "Trainer", start_date=start, end_date=end)
+        rows = self.db.query(HorsePerson).filter_by(horse_id=self.horse.id, person_id=self.trainer.id, role="Trainer").order_by(HorsePerson.start_date).all()
+        self.assertEqual([(row.start_date, row.end_date) for row in rows], periods)
 
     def test_latest_trainer_cohort_excludes_historical_conflict(self):
         old = self.db.query(Race).one()
