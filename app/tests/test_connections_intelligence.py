@@ -14,8 +14,8 @@ os.environ.setdefault("DATABASE_URL", "sqlite://")
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from database import Base
-from models import FramePullImport, Horse, HorsePerson, Person, PersonStable, Race, RaceEntry, Stable
-from services.connections_intelligence_service import RECENT_DAYS, build_intelligence_graph
+from models import FramePullImport, Horse, HorsePerson, Person, PersonStable, Race, RaceCourse, RaceEntry, Stable, TrackAlias
+from services.connections_intelligence_service import RECENT_DAYS, _ids, build_intelligence_graph
 from routers import connections
 
 
@@ -214,6 +214,137 @@ class IntelligenceGraphTest(unittest.TestCase):
         graph = build_intelligence_graph(self.db, "horse", horse.id, as_of=self.day)
         self.assertTrue(any(edge["edge_type"] == "likely_horse_stable" and edge["target"] == f"stable:{self.stable.id}" for edge in graph["edges"]))
         self.assertIsNone(horse.stable_id)
+
+    def test_comma_separated_additional_trainers_enter_latest_cohort_and_structure(self):
+        extra = [Person(name="Additional One"), Person(name="Additional Two")]
+        horse = Horse(name="Three trainers")
+        race = Race(track="Te Rapa", date=self.day, race_number=23, source_region="Northern")
+        self.db.add_all([*extra, horse, race])
+        self.db.flush()
+        self.db.add(RaceEntry(race_id=race.id, horse_id=horse.id, trainer_id=self.trainer.id,
+                              additional_trainer_ids=f"{extra[0].id},{extra[1].id}"))
+        self.db.commit()
+        graph = build_intelligence_graph(self.db, "horse", horse.id, as_of=self.day)
+        structure = {edge["source"] for edge in graph["edges"] if edge["edge_type"] == "trainer_structure" and edge["target"] == f"horse:{horse.id}"}
+        self.assertEqual(structure, {f"person:{person.id}" for person in [self.trainer, *extra]})
+        stable = next(edge for edge in graph["edges"] if edge["edge_type"] == "likely_horse_stable")
+        self.assertEqual(stable["evidence"]["trainer_ids"], sorted([self.trainer.id, *(person.id for person in extra)]))
+
+    def test_malformed_comma_list_deduplicates_and_ignores_invalid_ids(self):
+        extra = [Person(name="Additional Three"), Person(name="Additional Four")]
+        horse = Horse(name="Messy trainers")
+        race = Race(track="Te Rapa", date=self.day, race_number=24, source_region="Northern")
+        self.db.add_all([*extra, horse, race])
+        self.db.flush()
+        self.db.add(RaceEntry(race_id=race.id, horse_id=horse.id, trainer_id=self.trainer.id,
+                              additional_trainer_ids=f" {extra[0].id}, {extra[1].id},{extra[0].id},bad,0,-4 "))
+        self.db.commit()
+        graph = build_intelligence_graph(self.db, "horse", horse.id, as_of=self.day)
+        structure = {edge["source"] for edge in graph["edges"] if edge["edge_type"] == "trainer_structure" and edge["target"] == f"horse:{horse.id}"}
+        self.assertEqual(structure, {f"person:{person.id}" for person in [self.trainer, *extra]})
+        self.assertEqual(next(edge for edge in graph["edges"] if edge["edge_type"] == "likely_horse_stable")["evidence"]["trainer_ids"],
+                         sorted([self.trainer.id, *(person.id for person in extra)]))
+
+    def test_trainer_id_parser_accepts_storage_format_and_defensive_json_array(self):
+        for raw, expected in ((None, set()), ("", set()), ("12", {12}), ("12,34", {12, 34}),
+                              (" 12, 34,12 ", {12, 34}), ("bad,0,-2,12", {12}), ("[12,34]", {12, 34})):
+            self.assertEqual(_ids(raw), expected)
+
+    def test_configured_track_alias_joins_one_observed_track_day(self):
+        self.db.add_all([RaceCourse(name="Te Rapa", loveracing_name="Te Rapa Racecourse", short_code="TR", source_region="Northern"),
+                         TrackAlias(alias="Hamilton Racing", canonical_track="Te Rapa")])
+        for i in range(7):
+            self.observe(self.one_off, "  HAMILTON RACING  ", self.day - timedelta(days=9-i), 6000+i)
+        self.db.commit()
+        graph = build_intelligence_graph(self.db, "person", self.one_off.id, as_of=self.day)
+        edge = next(edge for edge in graph["edges"] if edge["edge_type"] == "likely_horse_associate" and edge["target"] == f"horse:{self.horses[0].id}")
+        self.assertEqual(edge["evidence"]["overlap_days"], 8)
+        self.assertTrue(all(item.startswith("te rapa:") for item in edge["evidence"]["track_days"]))
+
+    def test_old_stable_days_cannot_define_current_primary_or_current_stable_coverage(self):
+        stable = Stable(name="Recently covered")
+        horse = Horse(name="Recent stable horse", stable=stable)
+        self.db.add_all([stable, horse])
+        self.db.flush()
+        for i in range(16):
+            day = self.day - timedelta(days=3*365+i)
+            race = Race(track="Taupo", date=day, race_number=30, source_region="Northern")
+            self.db.add(race)
+            self.db.flush()
+            self.db.add(RaceEntry(race_id=race.id, horse_id=horse.id))
+            self.observe(self.a, "Taupo", day, 7000+i)
+        self.db.commit()
+        old_only = build_intelligence_graph(self.db, "stable", stable.id, as_of=self.day)
+        self.assertFalse(any(edge["edge_type"] == "observed_stable_coverage" for edge in old_only["edges"]))
+        self.assertFalse(any(pattern["type"] == "coverage" for pattern in old_only["patterns"]))
+        for i in range(8):
+            day = self.day - timedelta(days=i)
+            race = Race(track="Taupo", date=day, race_number=31, source_region="Northern")
+            self.db.add(race)
+            self.db.flush()
+            self.db.add(RaceEntry(race_id=race.id, horse_id=horse.id))
+            self.observe(self.b, "Taupo", day, 7100+i)
+        self.db.commit()
+        graph = build_intelligence_graph(self.db, "stable", stable.id, as_of=self.day)
+        coverage = [item for item in graph["patterns"] if item["type"] == "coverage"]
+        self.assertEqual([(item["person_id"], item["classification"], item["stable_track_days"]) for item in coverage],
+                         [(self.b.id, "likely_primary", 8)])
+        self.assertTrue(any(edge["edge_type"] == "observed_stable_coverage" and edge["source"] == f"person:{self.b.id}" for edge in graph["edges"]))
+        self.assertIn("recent", graph["model"]["horse_stable_temporal_policy"])
+
+    def test_region_specialisation_requires_known_repeated_region_evidence(self):
+        for name, region in (("Known region", "Northern"), ("Unknown region", None)):
+            stable = Stable(name=name)
+            horse = Horse(name=f"{name} horse", stable=stable)
+            self.db.add_all([stable, horse])
+            self.db.flush()
+            for i in range(8):
+                day = self.day - timedelta(days=40+i)
+                race = Race(track=f"{name} Track", date=day, race_number=32,
+                            source_region="Central" if name == "Known region" and i == 7 else region)
+                self.db.add(race)
+                self.db.flush()
+                self.db.add(RaceEntry(race_id=race.id, horse_id=horse.id))
+                self.observe(self.a, race.track, day, 8000 + (100 if region is None else 0) + i)
+            self.db.commit()
+            patterns = build_intelligence_graph(self.db, "stable", stable.id, as_of=self.day)["patterns"]
+            regions = [item for item in patterns if item["type"] == "region_specialisation"]
+            self.assertEqual([item["region"] for item in regions], ["Northern"] if region else [])
+
+    def test_conflicting_race_and_course_regions_do_not_supply_region_evidence(self):
+        course = RaceCourse(name="Conflict Track", source_region="Northern")
+        stable = Stable(name="Conflicted Region Stable")
+        horse = Horse(name="Conflicted Region Horse", stable=stable)
+        self.db.add_all([course, stable, horse])
+        self.db.flush()
+        for i in range(8):
+            day = self.day - timedelta(days=50+i)
+            race = Race(track=course.name, date=day, race_number=33, source_region="Central")
+            self.db.add(race)
+            self.db.flush()
+            self.db.add(RaceEntry(race_id=race.id, horse_id=horse.id))
+            self.observe(self.a, course.name, day, 8500+i)
+        self.db.commit()
+        patterns = build_intelligence_graph(self.db, "stable", stable.id, as_of=self.day)["patterns"]
+        self.assertFalse(any(item["type"] == "region_specialisation" for item in patterns))
+
+    def test_focused_cap_keeps_strong_high_id_over_weak_low_ids(self):
+        weak = [Person(name=f"Weak {i:02d}") for i in range(65)]
+        strong = Person(name="Strong high ID")
+        self.db.add_all([*weak, strong])
+        self.db.flush()
+        for person in weak:
+            for i in range(4):
+                self.observe(person, "Te Rapa", self.day - timedelta(days=i), 9000 + person.id*10+i)
+        self.db.add(PersonStable(person_id=strong.id, stable_id=self.stable.id))
+        self.db.commit()
+        graph = build_intelligence_graph(self.db, "stable", self.stable.id, as_of=self.day)
+        node_ids = {node["id"] for node in graph["nodes"]}
+        self.assertEqual(len(graph["nodes"]), 60)
+        self.assertIn(f"stable:{self.stable.id}", node_ids)
+        self.assertIn(f"person:{strong.id}", node_ids)
+        self.assertTrue(any(f"person:{person.id}" not in node_ids for person in weak))
+        self.assertFalse(self.db.dirty)
 
     def test_coverage_shift_requires_two_sufficient_time_windows(self):
         stable = Stable(name="Changing Stable")

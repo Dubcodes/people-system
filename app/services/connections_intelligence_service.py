@@ -12,11 +12,13 @@ from math import log2
 
 from sqlalchemy.orm import Session
 
-from models import FramePullImport, Horse, HorsePerson, ManualAttendee, Person, PersonStable, Race, RaceEntry, Stable
+from models import FramePullImport, Horse, HorsePerson, ManualAttendee, Person, PersonStable, Race, RaceCourse, RaceEntry, Stable, TrackAlias
+from services.region_service import normalize_region
 from services.time_service import is_active_on_date, local_today
 
 
 RECENT_DAYS = 365
+SHIFT_RECENT_DAYS = RECENT_DAYS // 2  # Compare 0–182 with 183–365 days, not with unbounded history.
 MIN_ASSOCIATION_DAYS = 3
 MIN_ASSOCIATION_STRENGTH = 25
 MIN_COVERAGE_DAYS = 4
@@ -28,20 +30,44 @@ MAX_EDGES = 120
 
 
 def _ids(raw: str | None) -> set[int]:
-    import json
-    try:
-        values = json.loads(raw or "[]")
-    except (ValueError, TypeError):
-        values = []
-    if not isinstance(values, list):
-        values = [values]
+    """Read the application's comma-separated trainer IDs (JSON array is legacy-compatible)."""
+    cleaned = (raw or "").strip()
+    if cleaned.startswith("[") and cleaned.endswith("]"):
+        cleaned = cleaned[1:-1]
     result = set()
-    for value in values:
+    for value in cleaned.split(","):
         try:
-            result.add(int(value))
+            numeric = int(value.strip())
         except (ValueError, TypeError):
             pass
+        else:
+            if numeric > 0:
+                result.add(numeric)
     return result
+
+
+def _track_map(courses: list[RaceCourse], aliases: list[TrackAlias]) -> tuple[dict[str, str], dict[str, set[str]]]:
+    """Map only explicit course names/codes and configured aliases; conflicting keys stay unmapped."""
+    candidates = defaultdict(set)
+    course_regions = defaultdict(set)
+    for course in courses:
+        canonical = " ".join((course.name or "").split()).casefold()
+        if not canonical:
+            continue
+        for value in (course.name, course.loveracing_name, course.short_code):
+            key = " ".join((value or "").split()).casefold()
+            if key:
+                candidates[key].add(canonical)
+        region = normalize_region(course.source_region)
+        if region:
+            course_regions[canonical].add(region)
+    course_map = {key: next(iter(values)) for key, values in candidates.items() if len(values) == 1}
+    for alias in aliases:
+        key = " ".join((alias.alias or "").split()).casefold()
+        target = " ".join((alias.canonical_track or "").split()).casefold()
+        if key and target:
+            candidates[key].add(course_map.get(target, target))
+    return ({key: next(iter(values)) for key, values in candidates.items() if len(values) == 1}, course_regions)
 
 
 def _strength(days: int, share: float, specificity: float = 1.0) -> int:
@@ -66,24 +92,34 @@ def build_intelligence_graph(db: Session, entity_type: str | None = None, entity
     attendance = db.query(ManualAttendee).all()
     horse_links = db.query(HorsePerson).all()
     person_stables = db.query(PersonStable).all()
+    track_names, course_regions = _track_map(db.query(RaceCourse).all(), db.query(TrackAlias).all())
+
+    def track_key(value: str | None) -> str:
+        cleaned = " ".join((value or "").split()).casefold()
+        return track_names.get(cleaned, cleaned)
 
     nodes = {node["id"]: node for kind, rows in (("person", people), ("horse", horses), ("stable", stables)) for row in rows.values() for node in [_node(kind, row)]}
     edges = []
     horse_days = defaultdict(set)  # horse -> {(track, date)}
     horse_event_sources = defaultdict(set)
     stable_days = defaultdict(lambda: defaultdict(set))  # stable -> event -> horse IDs
+    event_regions = defaultdict(set)  # conflicting or unknown regions must not yield a specialisation
     trainer_horses = defaultdict(lambda: defaultdict(set))
     trainer_entries = defaultdict(lambda: defaultdict(set))
     jockey_entries = defaultdict(lambda: defaultdict(set))
     latest_trainers = defaultdict(lambda: (None, set()))
     for row in entries:
         race = races[row.race_id]
-        event = (race.track.strip().casefold(), race.date)
+        event = (track_key(race.track), race.date)
         horse_days[row.horse_id].add(event)
         horse_event_sources[(row.horse_id, event)].add(f"race_entry:{row.id}")
         stable_id = horses[row.horse_id].stable_id
-        if stable_id in stables:
+        # Horse.stable is current, not a dated timeline: never project it onto old races.
+        if stable_id in stables and race.date >= as_of - timedelta(days=RECENT_DAYS):
             stable_days[stable_id][event].add(row.horse_id)
+            for region in (normalize_region(race.source_region), *course_regions.get(event[0], set())):
+                if region:
+                    event_regions[event].add(region)
         trainer_ids = ({row.trainer_id} if row.trainer_id else set()) | _ids(row.additional_trainer_ids)
         if row.jockey_id in people:
             jockey_entries[row.jockey_id][row.horse_id].add((row.race_id, row.id))
@@ -105,12 +141,12 @@ def build_intelligence_graph(db: Session, entity_type: str | None = None, entity
         except ValueError:
             continue
         if row.person_id in people and row.track and day <= as_of:
-            event = (row.track.strip().casefold(), day)
+            event = (track_key(row.track), day)
             presence[row.person_id].add(event)
             presence_sources[(row.person_id, event)].add(f"frame_pull:{row.id}")
     for row in attendance:
         if row.person_id in people and row.date <= as_of:
-            event = (row.track.strip().casefold(), row.date)
+            event = (track_key(row.track), row.date)
             presence[row.person_id].add(event)
             presence_sources[(row.person_id, event)].add(f"manual_attendance:{row.id}")
 
@@ -171,6 +207,7 @@ def build_intelligence_graph(db: Session, entity_type: str | None = None, entity
                     {"distinct_track_days": len(covered), "recent_track_days": len(recent), "stable_track_days": len(events),
                      "horses": sorted({horse for event in covered for horse in events[event]}),
                      "tracks": dict(sorted((track, sum(day_track == track for day_track, _ in covered)) for track in {track for track, _ in covered})),
+                     "horse_stable_temporal_policy": "Current Horse.stable projected only within recent analysis window; no dated HorseStable timeline exists.",
                      "latest": max(day for _, day in covered).isoformat(),
                      "source_ids": sorted({src for event in covered for src in (presence_sources[(person_id, event)] | {source for horse_id in events[event] for source in horse_event_sources[(horse_id, event)]})}),
                      "provenance": [{"tier": 2, "source": "stable_track_day_overlap", "count": len(covered)}]})
@@ -224,7 +261,18 @@ def build_intelligence_graph(db: Session, entity_type: str | None = None, entity
                     patterns.append({"type": "track_specialisation", "stable_id": stable_id, "person_id": person_id,
                                      "track": dominant, "track_days": track_counts[dominant], "observed_track_days": len(days),
                                      "provenance": [{"tier": 2, "source": "observed_stable_track_days"}]})
-        cutoff = as_of - timedelta(days=RECENT_DAYS // 2)
+            region_counts = defaultdict(int)
+            for event in days:
+                if len(event_regions[event]) == 1:
+                    region_counts[next(iter(event_regions[event]))] += 1
+            if sum(region_counts.values()) >= MIN_COVERAGE_DAYS:
+                dominant_region = max(region_counts, key=lambda region: (region_counts[region], region))
+                if region_counts[dominant_region] / len(days) >= .7:
+                    patterns.append({"type": "region_specialisation", "stable_id": stable_id, "person_id": person_id,
+                                     "region": dominant_region, "region_days": region_counts[dominant_region],
+                                     "known_region_days": sum(region_counts.values()), "observed_track_days": len(days),
+                                     "provenance": [{"tier": 2, "source": "Race.source_region_or_RaceCourse.source_region"}]})
+        cutoff = as_of - timedelta(days=SHIFT_RECENT_DAYS)
         historical_events = {event for event in event_horses if event[1] < cutoff}
         recent_events = set(event_horses) - historical_events
         if len(historical_events) >= MIN_PRIMARY_DAYS and len(recent_events) >= MIN_PRIMARY_DAYS and len(ranked) >= 2:
@@ -284,22 +332,22 @@ def build_intelligence_graph(db: Session, entity_type: str | None = None, entity
                  "provenance": [{"tier": 3, "source": "concurrent_split_events", "count": len(dates)}]})
 
     edges.sort(key=lambda item: (-item["strength"], item["id"]))
-    if entity_type and entity_id:
-        focus = f"{entity_type}:{entity_id}"
-        direct = [edge for edge in edges if focus in (edge["source"], edge["target"])]
-        neighbors = {focus, *(edge["target"] if edge["source"] == focus else edge["source"] for edge in direct)}
-        edges = [edge for edge in edges if edge["source"] in neighbors and edge["target"] in neighbors]
+    focus_key = f"{entity_type}:{entity_id}" if entity_type and entity_id else None
+    if focus_key:
+        # Select direct relationships first; a large secondary neighborhood must not crowd them out.
+        direct = [edge for edge in edges if focus_key in (edge["source"], edge["target"])]
+        direct_keys = [edge["target"] if edge["source"] == focus_key else edge["source"] for edge in direct]
+        ordered_keys = ([focus_key] if focus_key in nodes else []) + list(dict.fromkeys(key for key in direct_keys if key in nodes and key != focus_key))
     else:
         edges = edges[:MAX_EDGES]
-    edges = edges[:MAX_EDGES]
-    used = {endpoint for edge in edges for endpoint in (edge["source"], edge["target"])}
-    if entity_type and entity_id:
-        used.add(f"{entity_type}:{entity_id}")
-    focus_key = f"{entity_type}:{entity_id}" if entity_type and entity_id else None
-    ordered_keys = ([focus_key] if focus_key in nodes else []) + [key for key in sorted(used) if key in nodes and key != focus_key]
+        used = {endpoint for edge in edges for endpoint in (edge["source"], edge["target"])}
+        ordered_keys = [key for key in sorted(used) if key in nodes]
     selected_nodes = [nodes[key] for key in ordered_keys[:MAX_NODES]]
     selected_ids = {node["id"] for node in selected_nodes}
-    edges = [edge for edge in edges if edge["source"] in selected_ids and edge["target"] in selected_ids]
+    if focus_key:
+        secondary = [edge for edge in edges if focus_key not in (edge["source"], edge["target"])]
+        edges = direct + secondary
+    edges = [edge for edge in edges if edge["source"] in selected_ids and edge["target"] in selected_ids][:MAX_EDGES]
     if entity_type and entity_id:
         focus_stable = horses[entity_id].stable_id if entity_type == "horse" and entity_id in horses else None
         patterns = [item for item in patterns if (entity_type == "stable" and item.get("stable_id") == entity_id)
@@ -307,7 +355,9 @@ def build_intelligence_graph(db: Session, entity_type: str | None = None, entity
                                                      or any(entity_id in ids for ids in item.get("observed_people", {}).values())))
                     or (focus_stable is not None and item.get("stable_id") == focus_stable)]
     return {"nodes": selected_nodes, "edges": edges, "patterns": sorted(patterns, key=str)[:100],
-            "model": {"as_of": as_of.isoformat(), "recent_days": RECENT_DAYS, "minimum_association_days": MIN_ASSOCIATION_DAYS,
+            "model": {"as_of": as_of.isoformat(), "recent_days": RECENT_DAYS, "shift_recent_days": SHIFT_RECENT_DAYS,
+                      "horse_stable_temporal_policy": "Current Horse.stable is projected only across recent race days because no historical HorseStable timeline exists.",
+                      "minimum_association_days": MIN_ASSOCIATION_DAYS,
                       "minimum_association_strength": MIN_ASSOCIATION_STRENGTH,
                       "minimum_coverage_days": MIN_COVERAGE_DAYS, "absence_policy": "No observation is neutral; only positive presence counts.",
                       "strength_is_probability": False, "derived_writes": False}}
